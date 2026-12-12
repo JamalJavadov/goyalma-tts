@@ -38,6 +38,8 @@ DEFAULT_SETTINGS = {"speed": 1.0, "pause": 0.35, "para_pause": 0.7, "max_pause":
 
 # Quality modes: the same model with fewer or more refinement steps. Generation time grows linearly
 # with the step count (measured: 8 → 16 → 32 steps ≈ 1× → 2× → 4×).
+MAX_TEXT_CHARS = 200000  # ≈ 3.5 hours of speech; audio is finished block by block, so length is not a memory problem
+MAX_ENGINE_RESTARTS = 2
 MODES = {"high": 32, "normal": 16, "fast": 8}
 MODE_ORDER = ("high", "normal", "fast")
 COMFORT_RTF = 2.0        # a mode is recommended when 1 minute of speech takes at most about 2 minutes
@@ -489,8 +491,8 @@ class App:
         text = str(body.get("text", "")).strip()
         if not text:
             raise ValueError("Mətn boşdur.")
-        if len(text) > 60000:
-            raise ValueError("Mətn çox uzundur (maksimum 60 000 simvol). Hissələrə bölün.")
+        if len(text) > MAX_TEXT_CHARS:
+            raise ValueError("Mətn çox uzundur (maksimum 200 000 simvol). Hissələrə bölün.")
         voice = self.voices.get(str(body.get("voice", "goyalma")))
         if not voice:
             raise ValueError("Səs tapılmadı.")
@@ -557,9 +559,20 @@ class App:
                     elif cd >= ct:
                         job["eta_until"] = now + 1.0 + 0.03 * chars / self.perf.cps()
                 elif kind == "retry":
-                    job["stage"] = f"Hissə {ev.get('chunk')} təkrar yaradılır (tələffüz sürəti uyğun deyildi)…"
+                    job["stage"] = f"Hissə {ev.get('chunk')} keyfiyyət yoxlamasından keçmədi, yenidən yaradılır…"
 
         res = self.engine.run(command, listener)
+        # The engine saves every finished chunk, so after a crash (GPU driver reset, out of memory) the
+        # same command continues where it stopped instead of starting the whole text again.
+        restarts = 0
+        while res.get("crashed") and not self.cancel_requested and restarts < MAX_ENGINE_RESTARTS:
+            restarts += 1
+            log(f"job {jid}: engine stopped ({res.get('message')}); continuing, attempt {restarts}")
+            with self.job_lock:
+                if self.job and self.job["id"] == jid:
+                    self.job["stage"] = "Səs mühərriki yenidən başladılır, iş qaldığı yerdən davam edir…"
+            time.sleep(2.0)
+            res = self.engine.run(command, listener)
         with self.job_lock:
             job = self.job
             if self.cancel_requested:
@@ -608,28 +621,33 @@ class App:
         elif rt.IS_WIN:
             os.startfile(url)  # noqa
 
-    def trash(self, folder: Path):
-        if rt.IS_WIN:
-            import ctypes
-            from ctypes import wintypes
+    def delete_item(self, folder: Path):
+        """Permanently remove one history item from disk (not to the Trash), so the space is freed."""
+        root = rt.output_dir().resolve()
+        if folder.is_symlink():
+            folder.unlink()
+            return
+        target = folder.resolve()
+        if target.parent != root or not ITEM_RE.match(target.name):
+            raise ValueError("Yanlış element")
 
-            class SHFILEOPSTRUCTW(ctypes.Structure):
-                _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
-                            ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wintypes.BOOL),
-                            ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
-            op = SHFILEOPSTRUCTW(None, 3, str(folder) + "\0", None, 0x0040 | 0x0010 | 0x0004 | 0x0400, False, None, None)
-            if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) != 0:
-                raise OSError("Zibil qutusuna atmaq alınmadı")
-        elif rt.IS_MAC:
-            trash = Path.home() / ".Trash"
-            dest = trash / f"GoyAlma TTS {folder.name}"
-            n = 1
-            while dest.exists():
-                n += 1
-                dest = trash / f"GoyAlma TTS {folder.name} {n}"
-            shutil.move(str(folder), str(dest))
-        else:
-            shutil.rmtree(folder)
+        def make_writable(func, path, _exc):
+            # Windows: read-only files block deletion; clear the flag and retry once.
+            os.chmod(path, 0o700)
+            func(path)
+
+        last = None
+        for attempt in range(6):
+            try:
+                if not target.exists():
+                    return
+                shutil.rmtree(target, **({"onexc": make_writable} if sys.version_info >= (3, 12) else {"onerror": make_writable}))
+                return
+            except OSError as ex:
+                # A file can still be open for a moment (player, antivirus scan); wait and retry.
+                last = ex
+                time.sleep(0.25 * (attempt + 1))
+        raise OSError(f"Səsi silmək alınmadı: {last}")
 
     def save_settings(self, body):
         for k, v in body.items():
@@ -646,7 +664,7 @@ class App:
                 ok = False
             if ok:
                 self.settings[k] = v
-        self.settings["draft"] = str(self.settings.get("draft", ""))[:60000]
+        self.settings["draft"] = str(self.settings.get("draft", ""))[:MAX_TEXT_CHARS]
         write_json(self.settings_path, self.settings)
 
     def shutdown(self):
@@ -875,7 +893,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/delete":
                 if app.job and app.job.get("status") == "running" and app.job.get("id") == body.get("item"):
                     raise ValueError("Gedən işi silmək olmaz.")
-                app.trash(app.item_folder(body.get("item")))
+                app.delete_item(app.item_folder(body.get("item")))
                 return self._json({"ok": True})
             if url.path == "/api/voices/delete":
                 vid = str(body.get("id", ""))

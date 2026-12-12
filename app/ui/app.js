@@ -482,7 +482,7 @@ function renderHistory(freshId) {
         <button class="btn" data-act="save" title="${it.mp3 ? "MP3 faylını yüklə" : "WAV faylını yüklə"}">Yüklə</button>
         <button class="btn" data-act="reuse">Mətni götür</button>
         <div class="spacer"></div>
-        <button class="btn danger" data-act="delete" title="Zibil qutusuna at">Sil</button>
+        <button class="btn danger" data-act="delete" title="Kompüterdən birdəfəlik sil">Sil</button>
       </div>`;
     if (playing.id === it.id && playing.kind === "raw") card.querySelector('[data-act="raw"]').classList.add("on");
     card.addEventListener("click", (e) => onItemAction(e, it, card));
@@ -518,7 +518,7 @@ async function onItemAction(e, it, card) {
       return;
     }
     if (act === "delete") {
-      if (!confirm("Bu səs zibil qutusuna atılsın?")) return;
+      if (!confirm("Bu səs kompüterdən birdəfəlik silinsin? Geri qaytarmaq olmayacaq.")) return;
       if (playing.id === it.id) stopPlayer();
       await api.post("/api/delete", { item: it.id });
       card.style.opacity = ".3";

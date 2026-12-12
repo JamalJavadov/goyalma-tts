@@ -42,6 +42,9 @@ import audio_post  # noqa: E402
 import textplan  # noqa: E402
 
 MAX_REF_SECONDS = 15.0
+MAX_ATTEMPTS = 4          # takes per chunk before the best one is kept and marked for checking
+MAX_INNER_GAP = 0.9       # seconds of silence inside a chunk beyond its planned pauses = a failed take
+PART_VERSION = 2          # bump when chunk audio changes, so stale saved parts are not reused
 
 
 def emit(event, **fields):
@@ -144,14 +147,26 @@ class Engine:
             torch.cuda.empty_cache()
         self.load(allow_half=False)
 
-    def synth(self, text, prompt, speed, steps):
+    def target_seconds(self, text, prompt, speed):
+        """How long this chunk should last: the model's own letter-based estimate plus real time for the
+        pauses at the commas, colons and full stops inside it (the estimate alone leaves almost none,
+        so the model would run over the punctuation)."""
+        try:
+            tokens = self.model._estimate_target_tokens(text, prompt.ref_text, prompt.ref_audio_tokens.size(-1),
+                                                        speed=speed)
+            return tokens / self.model.audio_tokenizer.config.frame_rate + textplan.inner_pause_seconds(text) / speed
+        except Exception as exc:  # library change: fall back to the model's own estimate
+            print(f"[engine] duration estimate unavailable ({exc})", file=sys.stderr, flush=True)
+            return None
+
+    def synth(self, text, prompt, speed, steps, duration=None):
         """One model call. Returns (audio float32, model seconds). Half-precision failures fall back once."""
         import numpy as np
         import torch
         for _ in range(2):
             t = time.monotonic()
             audio = self.model.generate(text=text, language="az", voice_clone_prompt=prompt, speed=speed,
-                                        num_step=steps, guidance_scale=2.0, denoise=True,
+                                        duration=duration, num_step=steps, guidance_scale=2.0, denoise=True,
                                         postprocess_output=True, normalize_text=False)[0]
             if self.device == "mps":
                 torch.mps.synchronize()
@@ -221,6 +236,8 @@ class Engine:
 
     # ------------------------------------------------------------ generate
     def generate(self, job):
+        """Voice a whole text. Every finished chunk is saved under out_dir/parts, so a job that stops
+        half-way (crash, power loss, closed app) continues from where it was when it is sent again."""
         import numpy as np
         import soundfile as sf
         import torch
@@ -234,74 +251,113 @@ class Engine:
         if not plan:
             raise ValueError("Mətn boşdur.")
         out_dir = Path(job["out_dir"])
+        parts = out_dir / "parts"
+        parts.mkdir(parents=True, exist_ok=True)
+        index_path = parts / "index.json"
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        except Exception:
+            index = {}
         sr = self.model.sampling_rate
         seed0 = int(job.get("seed", 42))
+        voice_key = hashlib.sha256(json.dumps(job["voice"], sort_keys=True, ensure_ascii=True).encode()).hexdigest()[:12]
         t0 = time.monotonic()
-        clips, log = [], []
+        log = []
         chars_total = sum(len(c) for _, c, _ in plan)
         chars_done = 0
         model_seconds = gen_audio = 0.0
+        resumed = 0
         for n, (pi, chunk, pause) in enumerate(plan):
+            key = hashlib.sha256(json.dumps([PART_VERSION, chunk, speed, steps, max_pause, seed0, voice_key],
+                                            ensure_ascii=True).encode()).hexdigest()[:16]
+            part = parts / f"{n:05d}.wav"
+            saved = index.get(str(n))
+            if saved and saved.get("key") == key and part.exists():
+                log.append(dict(saved["log"], pause_before=pause))
+                chars_done += len(chunk)
+                resumed += 1
+                continue
             emit("progress", id=job["id"], done=n, total=len(plan), label=chunk[:80],
                  chars_done=chars_done, chars_total=chars_total, model_seconds=round(model_seconds, 2))
+            target = self.target_seconds(chunk, prompt, speed)
+            inner = textplan.inner_pause_seconds(chunk) / speed
             best = None
-            for attempt in range(3):
+            for attempt in range(MAX_ATTEMPTS):
                 seed = seed0 + attempt
                 torch.manual_seed(seed); np.random.seed(seed); random.seed(seed)
                 seen = self.reloads
-                audio, took = self.synth(chunk, prompt, speed, steps)
+                # later attempts also vary the length a little: a different length breaks a stuck reading
+                length = None if target is None else target * (1.0, 1.06, 0.95, 1.1)[attempt % 4]
+                audio, took = self.synth(chunk, prompt, speed, steps, length)
                 if self.reloads != seen:
                     prompt = self.prompt(job["voice"])
                 model_seconds += took
                 gen_audio += len(audio) / sr
                 trimmed, _, _ = audio_post.trim_edges(audio, sr)
-                ok, rate = plausible(chunk, len(trimmed) / sr, speed)
-                cand = {"audio": trimmed, "seed": seed, "rate": rate, "ok": ok}
+                ok, rate = plausible(chunk, max(0.3, len(trimmed) / sr - inner), speed)
+                gap = audio_post.longest_gap(trimmed, sr)
+                if gap > MAX_INNER_GAP + inner:
+                    ok = False   # a long silence inside a sentence: the model lost its place
+                cand = {"audio": trimmed, "seed": seed, "rate": rate, "ok": ok, "gap": round(gap, 2)}
                 if best is None or (ok and not best["ok"]) or (ok == best["ok"] and abs(rate - 15) < abs(best["rate"] - 15)):
                     best = cand
                 if ok:
                     break
                 emit("retry", id=job["id"], chunk=n + 1, rate=rate)
-            capped, removed = audio_post.cap_pauses(best["audio"], sr, max_pause)
-            clips.append(capped)
+            # never shorten the pauses the text asks for, only the model's accidental long silences
+            needed = 0.0 if not inner else max(textplan.INNER_PAUSE.values()) / speed + 0.12
+            cap = None if not max_pause else max(float(max_pause), needed)
+            capped, removed = audio_post.cap_pauses(best["audio"], sr, cap)
+            sf.write(str(part), capped, sr, subtype="FLOAT")
+            entry = {"paragraph": pi, "text": chunk, "pause_before": pause, "seed": best["seed"],
+                     "target_seconds": None if target is None else round(target, 2),
+                     "chars_per_second": best["rate"], "rate_ok": best["ok"], "longest_gap": best["gap"],
+                     "pause_removed_seconds": round(removed, 2), "seconds": round(len(capped) / sr, 2),
+                     "level_db": audio_post.speech_db(capped, sr),
+                     "peak": float(np.max(np.abs(capped))) if len(capped) else 0.0}
+            log.append(entry)
+            index[str(n)] = {"key": key, "log": entry}
+            tmp = index_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, index_path)
             chars_done += len(chunk)
-            log.append({"paragraph": pi, "text": chunk, "pause_before": pause, "seed": best["seed"],
-                        "chars_per_second": best["rate"], "rate_ok": best["ok"],
-                        "pause_removed_seconds": round(removed, 2), "seconds": round(len(capped) / sr, 2)})
         emit("progress", id=job["id"], done=len(plan), total=len(plan), label="Səs emal olunur…",
              chars_done=chars_total, chars_total=chars_total, model_seconds=round(model_seconds, 2))
 
-        levels = [audio_post.speech_db(c, sr) for c in clips]
-        known = sorted(v for v in levels if v is not None)
-        target = known[len(known) // 2] if known else None
-        pieces = []
-        for clip, level, (_, _, pause), entry in zip(clips, levels, plan, log):
-            gain = 0.0 if target is None or level is None else max(-6.0, min(6.0, target - level))
-            entry["gain_db"] = round(gain, 2)
-            if pieces and pause > 0:
-                pieces.append(np.zeros(int(pause * sr), dtype=np.float32))
-            pieces.append(audio_post.fade(clip * np.float32(10 ** (gain / 20)), sr))
-        raw = np.concatenate(pieces)
-        peak = float(np.max(np.abs(raw))) if len(raw) else 0.0
-        if peak > 0.98:
-            raw = raw * np.float32(0.98 / peak)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out_dir / "raw.wav"), raw, sr, subtype="PCM_24")
-        final, mastering = audio_post.master(raw, sr)
-        sf.write(str(out_dir / "voice.wav"), final, audio_post.OUTPUT_RATE, subtype="PCM_24")
-        mp3 = bool(job.get("mp3", True)) and audio_post.write_mp3(out_dir / "voice.mp3", final, audio_post.OUTPUT_RATE)
-        seconds = round(len(final) / audio_post.OUTPUT_RATE, 2)
+        # level-match the chunks, join them with the planned pauses (streamed to raw.wav), master
+        known = sorted(e["level_db"] for e in log if e["level_db"] is not None)
+        target_db = known[len(known) // 2] if known else None
+        for e in log:
+            e["gain_db"] = round(0.0 if target_db is None or e["level_db"] is None
+                                 else max(-6.0, min(6.0, target_db - e["level_db"])), 2)
+        peak = max((e["peak"] * 10 ** (e["gain_db"] / 20) for e in log), default=0.0)
+        scale = 0.98 / peak if peak > 0.98 else 1.0
+        raw_path = out_dir / "raw.wav"
+        with sf.SoundFile(str(raw_path), "w", samplerate=sr, channels=1, subtype="PCM_24") as raw:
+            for n, e in enumerate(log):
+                clip, _ = sf.read(str(parts / f"{n:05d}.wav"), dtype="float32")
+                if n and e["pause_before"] > 0:
+                    raw.write(np.zeros(int(e["pause_before"] * sr), dtype=np.float32))
+                raw.write(audio_post.fade(clip * np.float32(10 ** (e["gain_db"] / 20) * scale), sr))
+        want_mp3 = bool(job.get("mp3", True))
+        seconds, mastering, mp3 = audio_post.master_file(raw_path, sr, out_dir / "voice.wav",
+                                                         out_dir / "voice.mp3" if want_mp3 else None)
+        seconds = round(seconds, 2)
+        for e in log:
+            e.pop("peak", None)
         info = {
             "app": "GöyAlma TTS", "model": "LocalDoc/omnivoice-azerbaijani@66d98af8 (CC BY-NC 4.0)",
             "device": self.device, "half_precision": self.half, "voice": job["voice"].get("name", ""),
             "speed": speed, "steps": steps, "model_seconds": round(model_seconds, 2),
             "pause": job.get("pause"), "para_pause": job.get("para_pause"), "max_pause": max_pause,
             "numbers_as_words": bool(job.get("numbers", True)), "seed": seed0, "seconds": seconds,
-            "mastering": mastering, "mp3": mp3, "chunks": log,
+            "mastering": mastering, "mp3": mp3, "resumed_chunks": resumed, "chunks": log,
             "suspect_chunks": [i + 1 for i, e in enumerate(log) if not e["rate_ok"]],
             "elapsed_seconds": round(time.monotonic() - t0, 1),
         }
         (out_dir / "info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        import shutil
+        shutil.rmtree(parts, ignore_errors=True)
         emit("done", id=job["id"], seconds=seconds, elapsed=info["elapsed_seconds"], mp3=mp3,
              suspect=info["suspect_chunks"], steps=steps, speed=speed, model_seconds=round(model_seconds, 3),
              gen_audio_seconds=round(gen_audio, 3), speech_seconds=round(sum(e["seconds"] for e in log), 3),

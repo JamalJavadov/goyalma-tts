@@ -39,6 +39,19 @@ def speech_db(audio, sr):
     return float(20 * np.log10(np.sqrt(np.mean(rms[mask] ** 2)))) if mask.any() else None
 
 
+def longest_gap(audio, sr):
+    """Longest internal silence in seconds (same silence rule as cap_pauses)."""
+    rms, _, hop = active_frames(audio, sr)
+    if len(rms) == 0:
+        return 0.0
+    quiet = rms < max(float(rms.max()) * 10 ** (-38 / 20), 1e-4)
+    best = run = 0
+    for q in quiet[1:-1]:
+        run = run + 1 if q else 0
+        best = max(best, run)
+    return best * hop / sr
+
+
 def fade(audio, sr, fade_in=0.01, fade_out=0.02):
     out = audio.copy()
     a, b = min(len(out), int(fade_in * sr)), min(len(out), int(fade_out * sr))
@@ -225,3 +238,211 @@ def write_mp3(path, audio, sr, bitrate=192000):
         except OSError:
             pass
         return False
+
+
+# ---------------------------------------------------------------- streaming (any length)
+# Long texts (an hour of speech and more) are finished block by block, so memory use stays flat:
+# raw.wav is read twice (loudness, then processing) and voice.wav / voice.mp3 are written as they go.
+BLOCK_SECONDS = 20.0
+
+
+class LoudnessMeter:
+    """BS.1770-4 integrated loudness, fed block by block (same gating as integrated_lufs)."""
+
+    def __init__(self, sr):
+        from scipy.signal import lfilter_zi
+        (self.b1, self.a1), (self.b2, self.a2) = _k_weighting(sr)
+        self.z1 = lfilter_zi(self.b1, self.a1) * 0.0
+        self.z2 = lfilter_zi(self.b2, self.a2) * 0.0
+        self.hop = int(0.1 * sr)
+        self.carry = np.zeros(0)
+        self.bins = []          # mean square of each 100 ms
+
+    def feed(self, audio):
+        from scipy.signal import lfilter
+        y, self.z1 = lfilter(self.b1, self.a1, audio.astype(np.float64), zi=self.z1)
+        y, self.z2 = lfilter(self.b2, self.a2, y, zi=self.z2)
+        y = np.concatenate([self.carry, y * y])
+        n = len(y) // self.hop
+        if n:
+            self.bins.extend(y[:n * self.hop].reshape(n, self.hop).mean(axis=1).tolist())
+        self.carry = y[n * self.hop:]
+
+    def result(self):
+        bins = np.array(self.bins)
+        if len(bins) < 4:
+            z = [float(np.mean(np.concatenate([bins, self.carry])))] if len(bins) or len(self.carry) else []
+        else:
+            z = np.convolve(bins, np.ones(4) / 4, mode="valid")
+        z = np.array([v for v in z if v > 0])
+        if len(z) == 0:
+            return None
+        z = z[(-0.691 + 10 * np.log10(z)) > -70]
+        if len(z) == 0:
+            return None
+        rel = -0.691 + 10 * np.log10(np.mean(z)) - 10
+        z = z[(-0.691 + 10 * np.log10(z)) > rel]
+        return float(-0.691 + 10 * np.log10(np.mean(z))) if len(z) else None
+
+
+class _HighPass:
+    """70 Hz high-pass that keeps its state between blocks."""
+
+    def __init__(self, sr, hz=70.0):
+        from scipy.signal import butter
+        self.sos = butter(2, hz / (sr / 2), btype="highpass", output="sos")
+        self.zi = np.zeros((self.sos.shape[0], 2))
+
+    def __call__(self, audio):
+        from scipy.signal import sosfilt
+        y, self.zi = sosfilt(self.sos, audio.astype(np.float64), zi=self.zi)
+        return y.astype(np.float32)
+
+
+def _blocks(path, sr):
+    import soundfile as sf
+    with sf.SoundFile(str(path)) as f:
+        for block in f.blocks(blocksize=int(BLOCK_SECONDS * sr), dtype="float32", always_2d=True):
+            yield block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
+
+
+def _limited(blocks, sr, ceiling_db=PEAK_CEILING_DB):
+    """limit() applied block by block with enough context on both sides that the result is seamless."""
+    ctx = int(0.06 * sr)
+    prev_tail = np.zeros(0, np.float32)
+    pending = None
+    for block in blocks:
+        if pending is not None:
+            yield _limit_center(prev_tail, pending, block[:ctx], sr, ceiling_db)
+            prev_tail = pending[-ctx:]
+        pending = block
+    if pending is not None:
+        yield _limit_center(prev_tail, pending, np.zeros(0, np.float32), sr, ceiling_db)
+
+
+def _limit_center(before, block, after, sr, ceiling_db):
+    joined = np.concatenate([before, block, after]).astype(np.float32)
+    out = limit(joined, sr, ceiling_db)
+    return out[len(before):len(before) + len(block)]
+
+
+def master_file(raw_path, sr, wav_path, mp3_path=None, bitrate=192000):
+    """Master raw.wav into voice.wav (48 kHz, 24-bit) and optionally voice.mp3, in constant memory.
+
+    Same chain as master(): 70 Hz high-pass, loudness to TARGET_LUFS, look-ahead limiter at the peak
+    ceiling, 48 kHz resampling, 5 ms / 30 ms edge fades. Returns (seconds, mastering info, mp3 written).
+    """
+    import soundfile as sf
+    import soxr
+    # pass 1: loudness of the high-passed take
+    hp, meter = _HighPass(sr), LoudnessMeter(sr)
+    total = 0
+    for block in _blocks(raw_path, sr):
+        meter.feed(hp(block))
+        total += len(block)
+    before = meter.result()
+    gain_db = 0.0 if before is None else max(-20.0, min(20.0, TARGET_LUFS - before))
+    gain = np.float32(10 ** (gain_db / 20))
+
+    # pass 2: high-pass, gain, limiter, resample, fades, write
+    hp = _HighPass(sr)
+    gained = (hp(b) * gain for b in _blocks(raw_path, sr))
+    stream = soxr.ResampleStream(sr, OUTPUT_RATE, 1, dtype="float32", quality="VHQ")
+    out_total = int(round(total * OUTPUT_RATE / sr))
+    fade_in, fade_out = int(0.005 * OUTPUT_RATE), int(0.03 * OUTPUT_RATE)
+    after_meter, peak, written = LoudnessMeter(OUTPUT_RATE), 0.0, 0
+    mp3 = None
+    if mp3_path is not None:
+        mp3 = _Mp3Writer(mp3_path, OUTPUT_RATE, bitrate)
+    held = np.zeros(0, np.float32)   # the last fade_out samples are held back until the end is known
+
+    def emit(chunk, wav):
+        nonlocal written, peak
+        if not len(chunk):
+            return
+        if written < fade_in:
+            n = min(len(chunk), fade_in - written)
+            chunk = chunk.copy()
+            chunk[:n] *= np.linspace(written / fade_in, (written + n) / fade_in, n, endpoint=False, dtype=np.float32)
+        chunk = np.clip(chunk, -1.0, 1.0)
+        wav.write(chunk)
+        if mp3 is not None:
+            mp3.write(chunk)
+        after_meter.feed(chunk)
+        peak = max(peak, float(np.max(np.abs(chunk))))
+        written += len(chunk)
+
+    with sf.SoundFile(str(wav_path), "w", samplerate=OUTPUT_RATE, channels=1, subtype="PCM_24") as wav:
+        # 0.3 dB of headroom: resampling to 48 kHz can raise peaks slightly above the 24 kHz ceiling
+        for block in _limited(gained, sr, PEAK_CEILING_DB - 0.3):
+            y = stream.resample_chunk(block.astype(np.float32), last=False)
+            y = np.concatenate([held, y])
+            held = y[-fade_out:] if len(y) > fade_out else y
+            emit(y[:len(y) - len(held)], wav)
+        y = np.concatenate([held, stream.resample_chunk(np.zeros(0, np.float32), last=True)])
+        if len(y):
+            n = min(len(y), fade_out)
+            y = y.copy()
+            y[-n:] *= np.linspace(1, 0, n, dtype=np.float32)
+        emit(y, wav)
+    ok_mp3 = mp3.close() if mp3 is not None else False
+    after = after_meter.result()
+    info = {"lufs_before": None if before is None else round(before, 1),
+            "lufs": None if after is None else round(after, 1), "gain_db": round(gain_db, 2),
+            "peak_dbfs": round(20 * math.log10(max(peak, 1e-9)), 2) if written else None,
+            "sample_rate": OUTPUT_RATE}
+    return written / OUTPUT_RATE, info, ok_mp3
+
+
+class _Mp3Writer:
+    """Incremental MP3 encoder (PyAV). A failure only disables the MP3; the WAV is unaffected."""
+
+    def __init__(self, path, sr, bitrate):
+        self.path, self.sr, self.ok = path, sr, True
+        try:
+            import av
+            self.av = av
+            self.out = av.open(str(path), "w", format="mp3")
+            self.stream = self.out.add_stream("mp3", rate=sr)
+            self.stream.bit_rate = bitrate
+            self.stream.layout = "mono"
+            self.pts = 0
+        except Exception:
+            self.ok = False
+            self._remove()
+
+    def write(self, audio):
+        if not self.ok:
+            return
+        try:
+            frame = self.av.AudioFrame.from_ndarray(audio.astype(np.float32).reshape(1, -1), format="flt", layout="mono")
+            frame.sample_rate = self.sr
+            frame.pts = self.pts
+            self.pts += len(audio)
+            for packet in self.stream.encode(frame):
+                self.out.mux(packet)
+        except Exception:
+            self.ok = False
+
+    def close(self):
+        if self.ok:
+            try:
+                for packet in self.stream.encode(None):
+                    self.out.mux(packet)
+            except Exception:
+                self.ok = False
+        try:
+            if hasattr(self, "out"):
+                self.out.close()
+        except Exception:
+            self.ok = False
+        if not self.ok:
+            self._remove()
+        return self.ok
+
+    def _remove(self):
+        try:
+            import os
+            os.remove(self.path)
+        except OSError:
+            pass
