@@ -17,7 +17,7 @@ const api = {
   async get(path) {
     const r = await fetch(path, { headers: { "X-Token": TOKEN }, cache: "no-store" });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || r.statusText);
+    if (!r.ok) throw apiError(r, j);
     return j;
   },
   async post(path, body, headers) {
@@ -28,10 +28,15 @@ const api = {
       body: isJson ? JSON.stringify(body || {}) : body,
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || r.statusText);
+    if (!r.ok) throw apiError(r, j);
     return j;
   },
 };
+function apiError(r, j) {
+  const e = new Error(j.error || r.statusText);
+  e.status = r.status; e.gone = !!j.gone || r.status === 410;
+  return e;
+}
 const fileUrl = (item, kind, download) =>
   `/api/audio?item=${encodeURIComponent(item)}&kind=${kind}&t=${encodeURIComponent(TOKEN)}${download ? "&download=1" : ""}`;
 
@@ -103,9 +108,16 @@ async function refresh() {
     return schedule(2000);
   }
   render();
+  if (mainInit && state.history_rev !== undefined && state.history_rev !== historyRev && historyRev !== null) {
+    historyRev = state.history_rev;
+    loadHistory().catch(() => {});
+  }
   const busy = state.setup.state === "running" || (state.job && state.job.status === "running");
   schedule(busy ? 700 : 3000);
 }
+let historyRev = null;
+window.addEventListener("focus", () => refresh());
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 function schedule(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(refresh, ms); }
 
 function render() {
@@ -235,16 +247,18 @@ $("wSkip").addEventListener("click", async () => {
 });
 
 /* mode picker (main view) */
+let modesHtml = "";
 function renderModes() {
   if (!settings || !state) return;
   const chars = $("text").value.trim().length;
   const p = state.perf, rec = p ? p.recommended : null;
   const busy = isBusy();
-  $("modeList").innerHTML = MODES.map((m) => {
+  const html = MODES.map((m) => {
     let sub = "";
     if (p) sub = chars ? fmtDur(estimate(chars, m.id)) : `1 dəq. mətn ${fmtDur(estimate(60 * p.cps, m.id, true, 1))}`;
     return modeCard(m, settings.quality, rec, sub, false);
   }).join("");
+  if (html !== modesHtml) { $("modeList").innerHTML = html; modesHtml = html; }
   for (const b of $("modeList").querySelectorAll("button")) b.disabled = busy;
   const cpu = (state.engine.device || state.hardware.accelerator) === "cpu";
   const note = state.on_battery && cpu && settings.quality !== "fast"
@@ -447,9 +461,20 @@ $("vSave").addEventListener("click", async (e) => {
 });
 
 /* history */
+const PLAY_SVG = '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
+const PAUSE_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
 async function loadHistory() {
+  const rev = state ? state.history_rev : null;
   items = (await api.get("/api/history")).items;
+  historyRev = rev ?? "";
+  if (playing.id && !items.some((i) => i.id === playing.id)) stopPlayer();   // its files are gone
   renderHistory();
+}
+// A card whose files were removed outside the window (Finder, Explorer): say so and resync the list.
+async function itemGone(ex, it) {
+  if (playing.id === it.id) stopPlayer();
+  toast(ex.message || "Bu səs artıq kompüterdə yoxdur. Siyahı yeniləndi.", true);
+  await loadHistory().catch(() => {});
 }
 function renderHistory(freshId) {
   const list = $("historyList");
@@ -466,9 +491,7 @@ function renderHistory(freshId) {
     const isPlaying = playing.id === it.id && !player.paused;
     card.innerHTML = `
       <div class="item-top">
-        <button class="play" data-act="play" title="Dinlə">${isPlaying ?
-          '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>' :
-          '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>'}</button>
+        <button class="play" data-act="play" data-state="${isPlaying}" title="Dinlə">${isPlaying ? PAUSE_SVG : PLAY_SVG}</button>
         <div class="item-meta">
           <div class="item-title">${esc(fmtDate(it.date))} <span class="dur">${fmtTime(it.seconds)}</span></div>
           <div class="item-sub">${esc(it.voice || "")}${it.suspect && it.suspect.length ? ` · <span class="warn-tag">yoxlayın: hissə ${it.suspect.join(", ")}</span>` : ""}</div>
@@ -495,7 +518,7 @@ async function onItemAction(e, it, card) {
   const act = target.dataset.act;
   try {
     if (act === "play") {
-      if (playing.id === it.id && playing.kind === "voice") return player.paused ? player.play() : player.pause();
+      if (playing.id === it.id && playing.kind === "voice") { if (player.paused) player.play().catch(() => {}); else player.pause(); return; }
       return playUrl(fileUrl(it.id, it.has_voice ? "voice" : "raw"), it.id, "voice");
     }
     if (act === "raw") {
@@ -509,8 +532,16 @@ async function onItemAction(e, it, card) {
       const go = () => { if (isFinite(player.duration)) player.currentTime = frac * player.duration; };
       return isFinite(player.duration) ? go() : player.addEventListener("loadedmetadata", go, { once: true });
     }
-    if (act === "reveal") return api.post("/api/reveal", { item: it.id });
-    if (act === "save") { location.href = fileUrl(it.id, it.mp3 ? "mp3" : "voice", true); return; }
+    if (act === "reveal") { await api.post("/api/reveal", { item: it.id }); return; }
+    if (act === "save") {
+      // check first: navigating to a missing file would replace the whole window with an error page
+      const url = fileUrl(it.id, it.mp3 ? "mp3" : "voice", true);
+      const head = await fetch(url, { method: "HEAD", cache: "no-store" });
+      if (!head.ok) throw Object.assign(new Error("Bu səsin faylı artıq kompüterdə yoxdur. Siyahı yeniləndi."), { gone: true });
+      const a = document.createElement("a");
+      a.href = url; a.download = ""; document.body.appendChild(a); a.click(); a.remove();
+      return;
+    }
     if (act === "reuse") {
       const { text } = await api.get(`/api/text?item=${encodeURIComponent(it.id)}`);
       if (isBusy()) return;
@@ -524,24 +555,50 @@ async function onItemAction(e, it, card) {
       card.style.opacity = ".3";
       await loadHistory();
     }
-  } catch (ex) { toast(ex.message, true); }
+  } catch (ex) {
+    if (ex.gone) return itemGone(ex, it);
+    toast(ex.message, true);
+  }
 }
 
 /* player */
 function playUrl(url, id, kind) {
   player.src = url; playing = { id, kind };
-  renderHistory();
+  syncPlaying();
   return player.play().catch(() => {});
 }
-function stopPlayer() { player.pause(); player.removeAttribute("src"); player.load(); playing = { id: null, kind: null }; renderHistory(); }
+// Play state shown on the cards, updated in place: rebuilding the list while the user presses a
+// button swaps the button under the pointer and the click is lost.
+function syncPlaying() {
+  for (const card of document.querySelectorAll("#historyList .item")) {
+    const on = card.dataset.id === playing.id;
+    card.classList.toggle("playing", on);
+    const btn = card.querySelector('[data-act="play"]');
+    const live = on && !player.paused;
+    if (btn && btn.dataset.state !== String(live)) {
+      btn.dataset.state = String(live);
+      btn.innerHTML = live ? PAUSE_SVG : PLAY_SVG;
+    }
+    const raw = card.querySelector('[data-act="raw"]');
+    if (raw) raw.classList.toggle("on", on && playing.kind === "raw");
+    if (!on) { const f = card.querySelector(".seek .fill"); if (f) f.style.width = "0%"; }
+  }
+}
+function stopPlayer() { playing = { id: null, kind: null }; player.pause(); player.removeAttribute("src"); player.load(); syncPlaying(); }
 player.addEventListener("timeupdate", () => {
   if (!playing.id) return;
   const card = document.querySelector(`.item[data-id="${CSS.escape(playing.id)}"] .seek .fill`);
   if (card && isFinite(player.duration)) card.style.width = `${(player.currentTime / player.duration) * 100}%`;
 });
-player.addEventListener("ended", () => { playing = { id: null, kind: null }; renderHistory(); });
-player.addEventListener("pause", () => renderHistory());
-player.addEventListener("play", () => renderHistory());
+player.addEventListener("ended", () => { playing = { id: null, kind: null }; syncPlaying(); });
+player.addEventListener("pause", () => syncPlaying());
+player.addEventListener("play", () => syncPlaying());
+player.addEventListener("error", () => {
+  // the file could not be loaded (removed outside the window): resync instead of a silent dead button
+  if (!playing.id || !player.getAttribute("src")) return;
+  const it = items.find((i) => i.id === playing.id) || { id: playing.id };
+  itemGone(new Error("Bu səsin faylı artıq kompüterdə yoxdur. Siyahı yeniləndi."), it);
+});
 
 /* ------------------------------------------------------------ job */
 const isBusy = () => state && state.job && state.job.status === "running";

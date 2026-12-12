@@ -38,6 +38,10 @@ DEFAULT_SETTINGS = {"speed": 1.0, "pause": 0.35, "para_pause": 0.7, "max_pause":
 
 # Quality modes: the same model with fewer or more refinement steps. Generation time grows linearly
 # with the step count (measured: 8 → 16 → 32 steps ≈ 1× → 2× → 4×).
+class ItemGone(ValueError):
+    """A history item whose folder no longer exists on disk."""
+
+
 MAX_TEXT_CHARS = 200000  # ≈ 3.5 hours of speech; audio is finished block by block, so length is not a memory problem
 MAX_ENGINE_RESTARTS = 2
 MODES = {"high": 32, "normal": 16, "fast": 8}
@@ -339,7 +343,7 @@ class App:
                 "job": job, "output_dir": str(rt.output_dir()), "update": self.update,
                 "website": rt.MANIFEST.get("website"), "perf": self.perf.public() if perf_ok else None,
                 "bench": bench, "welcome": welcome, "on_battery": rt.on_battery(),
-                "greeting": GREETING_DISPLAY}
+                "greeting": GREETING_DISPLAY, "history_rev": self.history_rev()}
 
     # ------------------------------------------------------------ speed check + greeting
     def bench_snapshot(self):
@@ -481,8 +485,27 @@ class App:
             raise ValueError("Yanlış element")
         folder = rt.output_dir() / item
         if not folder.is_dir():
-            raise ValueError("Element tapılmadı")
+            raise ItemGone("Bu səs artıq kompüterdə yoxdur (silinib və ya köçürülüb). Siyahı yeniləndi.")
         return folder
+
+    def history_rev(self):
+        """A cheap fingerprint of the output folder. The window compares it on every status poll and
+        reloads the list when voices were added, removed or changed outside it (Finder, Explorer,
+        another window), so a card never points at files that are gone."""
+        root = rt.output_dir()
+        parts = []
+        try:
+            with os.scandir(root) as it:
+                for e in it:
+                    if e.is_dir() and ITEM_RE.match(e.name):
+                        try:
+                            parts.append(f"{e.name}:{int(e.stat().st_mtime)}")
+                        except OSError:
+                            pass
+        except OSError:
+            return ""
+        parts.sort()
+        return f"{len(parts)}-{abs(hash(tuple(parts))) % 10**12}"
 
     # ------------------------------------------------------------ generation
     def generate(self, body):
@@ -805,8 +828,10 @@ class Handler(BaseHTTPRequestHandler):
                 folder = app.item_folder(query.get("item", [""])[0])
                 kind = query.get("kind", ["voice"])[0]
                 name = {"voice": "voice.wav", "raw": "raw.wav", "mp3": "voice.mp3"}.get(kind)
-                if not name or not (folder / name).is_file():
+                if not name:
                     return self._error("Fayl tapılmadı", 404)
+                if not (folder / name).is_file():
+                    raise ItemGone("Bu səsin faylı artıq kompüterdə yoxdur. Siyahı yeniləndi.")
                 dl = None
                 if query.get("download"):
                     dl = f"GoyAlma-TTS-{folder.name}{Path(name).suffix}"
@@ -822,6 +847,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error("Səs tapılmadı", 404)
                 return self._file(Path(voice["audio"]))
             return self._error("not found", 404)
+        except ItemGone as exc:
+            return self._json({"error": str(exc), "gone": True}, 410)
         except ValueError as exc:
             return self._error(str(exc))
         except Exception as exc:
@@ -893,7 +920,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/delete":
                 if app.job and app.job.get("status") == "running" and app.job.get("id") == body.get("item"):
                     raise ValueError("Gedən işi silmək olmaz.")
-                app.delete_item(app.item_folder(body.get("item")))
+                try:
+                    app.delete_item(app.item_folder(body.get("item")))
+                except ItemGone:
+                    pass   # already gone (deleted in Finder/Explorer): the goal is reached
                 return self._json({"ok": True})
             if url.path == "/api/voices/delete":
                 vid = str(body.get("id", ""))
@@ -906,6 +936,8 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=lambda: (time.sleep(0.2), stop(app)), daemon=True).start()
                 return
             return self._error("not found", 404)
+        except ItemGone as exc:
+            return self._json({"error": str(exc), "gone": True}, 410)
         except ValueError as exc:
             return self._error(str(exc))
         except Exception as exc:
