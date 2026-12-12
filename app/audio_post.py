@@ -111,6 +111,121 @@ def cap_pauses(audio, sr, max_pause):
     return out.astype(np.float32), removed / sr
 
 
+# ---------------------------------------------------------------- sentence edges
+# OmniVoice fills the whole duration window it is given. Before the first word it puts an inhale (an 80-260 ms
+# hiss followed by a short dip) and after the last syllable a ~200 ms low hum (50-300 Hz), breath noise and
+# sometimes a click. clean_edges() cuts both, keeping the word itself; the planned pause is added afterwards.
+FRICATIVE_START = set("çsşfhxzjc")   # words whose first sound is a hiss: the hiss belongs to the word
+PLOSIVE_START = set("ktpqgdb")       # burst/aspiration before the vowel: keep up to 40 ms of it
+
+
+def edge_bands(audio, sr):
+    """dB per 10 ms step (20 ms Hann window) in 50-300 Hz, 300-1000 Hz and 1-5 kHz."""
+    hop = int(sr * 0.01)
+    nfft = 1 << int(math.ceil(math.log2(2 * hop)))
+    n = len(audio) // hop - 1
+    if n <= 0:
+        z = np.zeros(0)
+        return z, z, z, hop
+    idx = np.arange(n)[:, None] * hop + np.arange(2 * hop)[None, :]
+    frames = audio[idx].astype(np.float64) * np.hanning(2 * hop)
+    power = np.abs(np.fft.rfft(frames, nfft, axis=1)) ** 2
+    f = np.fft.rfftfreq(nfft, 1 / sr)
+
+    def band(lo, hi):
+        return 10 * np.log10(power[:, (f >= lo) & (f < hi)].sum(axis=1) + 1e-12)
+    return band(50, 300), band(300, 1000), band(1000, 5000), hop
+
+
+def _first_letter(text):
+    return next((ch for ch in (text or "").lower() if ch.isalpha()), "")
+
+
+def cut_start(audio, sr, text="", bands=None, pre=0.02, fade_s=0.015, look=0.8):
+    """Index where the first word starts (breath and other sounds before it are dropped).
+    1. onset: first 40 ms of clear speech (300-1000 Hz within 15 dB of the chunk's typical level; for a word that
+       starts with a hiss sound also 1-5 kHz within 11 dB);
+    2. walk back to the first dip of >= 30 ms where every band is quiet; what is before it is breath;
+    3. after the dip, start at the first voiced frame (first hiss frame for ç/s/ş/…; up to 40 ms of burst for k/t/p/q…)."""
+    lo, mi, hi, hop = bands if bands is not None else edge_bands(audio, sr)
+    if len(mi) < 10:
+        return 0
+    rl, rm, rh = np.percentile(lo, 90), np.percentile(mi, 90), np.percentile(hi, 90)
+    first = _first_letter(text)
+    fricative, plosive = first in FRICATIVE_START, first in PLOSIVE_START
+    voiced = (lo > rl - 20) | (mi > rm - 22)
+    hiss = hi > rh - 20
+    quiet = (lo < rl - 25) & (mi < rm - 30) & (hi < rh - 22)
+    speech = (mi > rm - 15) | ((hi > rh - 11) if fricative else False)
+    last = min(len(mi), int(look / 0.01))
+    onset = next((i for i in range(0, last - 3) if speech[i:i + 4].all()), None)
+    if onset is None:
+        return 0
+    region, run = 0, 0
+    for j in range(onset - 1, -1, -1):
+        run = run + 1 if quiet[j] else 0
+        if run >= 3:
+            region = j + run
+            break
+    begin = next((f for f in range(region, onset + 1) if voiced[f] or (fricative and hiss[f])), onset)
+    if plosive:
+        k = 0
+        while k < 4 and begin - 1 >= region and hiss[begin - 1]:
+            begin -= 1
+            k += 1
+    return max(0, begin * hop - int(pre * sr))
+
+
+def cut_end(audio, sr, bands=None, keep=0.03, look=0.9):
+    """Index where the sentence ends: 30 ms after the last frame whose 300-1000 Hz energy is within 15 dB, or 1-5 kHz
+    within 11 dB (final s, ş, x, t, q), of the chunk's typical speech level. A short separate sound after the
+    sentence (<= 60 ms after a gap of >= 50 ms: click, lip smack) is not speech."""
+    lo, mi, hi, hop = bands if bands is not None else edge_bands(audio, sr)
+    if len(mi) < 5:
+        return len(audio)
+    rm, rh = np.percentile(mi, 90), np.percentile(hi, 90)
+    first = max(0, len(mi) - int(look / 0.01))
+    idx = list(np.nonzero((mi[first:] > rm - 15) | (hi[first:] > rh - 11))[0])
+    if not idx:
+        return len(audio)
+    while True:
+        start = len(idx) - 1
+        while start > 0 and idx[start] - idx[start - 1] == 1:
+            start -= 1
+        if start == 0:
+            break
+        if idx[-1] - idx[start] + 1 <= 6 and idx[start] - idx[start - 1] - 1 >= 5:
+            idx = idx[:start]
+        else:
+            break
+    return min(len(audio), (first + idx[-1] + 2) * hop + int(keep * sr))
+
+
+def clean_edges(audio, sr, text=""):
+    """Cut the breath before the first word and the hum/breath/click after the last one, with short raised-cosine
+    fades. Falls back to a plain silence trim if the result would look wrong (very short or most of the take gone).
+    Returns (audio, seconds cut at the start, seconds cut at the end)."""
+    if len(audio) < int(0.3 * sr):
+        out, a, b = trim_edges(audio, sr)
+        return fade(out, sr), a, b
+    bands = edge_bands(audio, sr)
+    s = cut_start(audio, sr, text, bands)
+    e = cut_end(audio, sr, bands)
+    if e - s < max(int(0.25 * sr), int(0.45 * len(audio))):
+        out, a, b = trim_edges(audio, sr)
+        return fade(out, sr), a, b
+    out = audio[s:e].astype(np.float32).copy()
+    k = min(int(0.015 * sr), len(out) // 4)
+    if s > 0 and k:
+        out[:k] *= np.sin(np.linspace(0, math.pi / 2, k, dtype=np.float32)) ** 2
+    elif k:
+        out[:k] *= np.linspace(0, 1, k, dtype=np.float32)
+    k = min(int(0.03 * sr), len(out) // 4)
+    if k:
+        out[-k:] *= np.cos(np.linspace(0, math.pi / 2, k, dtype=np.float32)) ** 2
+    return out, s / sr, (len(audio) - e) / sr
+
+
 # ---------------------------------------------------------------- loudness (BS.1770-4)
 def _k_weighting(fs):
     G, Q, fc = 3.999843853973347, 0.7071752369554196, 1681.974450955533

@@ -44,7 +44,7 @@ import textplan  # noqa: E402
 MAX_REF_SECONDS = 15.0
 MAX_ATTEMPTS = 4          # takes per chunk before the best one is kept and marked for checking
 MAX_INNER_GAP = 0.9       # seconds of silence inside a chunk beyond its planned pauses = a failed take
-PART_VERSION = 2          # bump when chunk audio changes, so stale saved parts are not reused
+PART_VERSION = 3          # bump when chunk audio changes, so stale saved parts are not reused
 
 
 def emit(event, **fields):
@@ -167,7 +167,10 @@ class Engine:
             t = time.monotonic()
             audio = self.model.generate(text=text, language="az", voice_clone_prompt=prompt, speed=speed,
                                         duration=duration, num_step=steps, guidance_scale=2.0, denoise=True,
-                                        postprocess_output=True, normalize_text=False)[0]
+                                        # no built-in silence trim / 100 ms fade / padding: clean_edges() cuts the
+                                        # breath before and the hum/breath after each sentence precisely
+                                        postprocess_output=False, fade_duration=0.0, pad_duration=0.0,
+                                        normalize_text=False)[0]
             if self.device == "mps":
                 torch.mps.synchronize()
             elif self.device == "cuda":
@@ -293,12 +296,13 @@ class Engine:
                     prompt = self.prompt(job["voice"])
                 model_seconds += took
                 gen_audio += len(audio) / sr
-                trimmed, _, _ = audio_post.trim_edges(audio, sr)
+                trimmed, cut_in, cut_out = audio_post.clean_edges(audio, sr, chunk)
                 ok, rate = plausible(chunk, max(0.3, len(trimmed) / sr - inner), speed)
                 gap = audio_post.longest_gap(trimmed, sr)
                 if gap > MAX_INNER_GAP + inner:
                     ok = False   # a long silence inside a sentence: the model lost its place
-                cand = {"audio": trimmed, "seed": seed, "rate": rate, "ok": ok, "gap": round(gap, 2)}
+                cand = {"audio": trimmed, "seed": seed, "rate": rate, "ok": ok, "gap": round(gap, 2),
+                        "edges": [round(cut_in, 3), round(cut_out, 3)]}
                 if best is None or (ok and not best["ok"]) or (ok == best["ok"] and abs(rate - 15) < abs(best["rate"] - 15)):
                     best = cand
                 if ok:
@@ -306,13 +310,15 @@ class Engine:
                 emit("retry", id=job["id"], chunk=n + 1, rate=rate)
             # never shorten the pauses the text asks for, only the model's accidental long silences
             needed = 0.0 if not inner else max(textplan.INNER_PAUSE.values()) / speed + 0.12
-            cap = None if not max_pause else max(float(max_pause), needed)
+            # OmniVoice's own trim used to shorten silences over 0.5 s; it is off now, so 0.5 s is the default cap
+            cap = max(float(max_pause) if max_pause else 0.5, needed)
             capped, removed = audio_post.cap_pauses(best["audio"], sr, cap)
             sf.write(str(part), capped, sr, subtype="FLOAT")
             entry = {"paragraph": pi, "text": chunk, "pause_before": pause, "seed": best["seed"],
                      "target_seconds": None if target is None else round(target, 2),
                      "chars_per_second": best["rate"], "rate_ok": best["ok"], "longest_gap": best["gap"],
-                     "pause_removed_seconds": round(removed, 2), "seconds": round(len(capped) / sr, 2),
+                     "pause_removed_seconds": round(removed, 2), "edge_cut_seconds": best["edges"],
+                     "seconds": round(len(capped) / sr, 2),
                      "level_db": audio_post.speech_db(capped, sr),
                      "peak": float(np.max(np.abs(capped))) if len(capped) else 0.0}
             log.append(entry)
@@ -338,7 +344,7 @@ class Engine:
                 clip, _ = sf.read(str(parts / f"{n:05d}.wav"), dtype="float32")
                 if n and e["pause_before"] > 0:
                     raw.write(np.zeros(int(e["pause_before"] * sr), dtype=np.float32))
-                raw.write(audio_post.fade(clip * np.float32(10 ** (e["gain_db"] / 20) * scale), sr))
+                raw.write(clip * np.float32(10 ** (e["gain_db"] / 20) * scale))   # edges already faded
         want_mp3 = bool(job.get("mp3", True))
         seconds, mastering, mp3 = audio_post.master_file(raw_path, sr, out_dir / "voice.wav",
                                                          out_dir / "voice.mp3" if want_mp3 else None)
