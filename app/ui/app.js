@@ -1,0 +1,655 @@
+/* GöyAlma TTS interface */
+"use strict";
+
+const qs = new URLSearchParams(location.search);
+const TOKEN = (location.hash || "").slice(1) || sessionStorage.getItem("t") || "";
+sessionStorage.setItem("t", TOKEN);
+if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+const PLATFORM = qs.get("platform") || (navigator.platform.toLowerCase().includes("mac") ? "mac" : "win");
+document.documentElement.classList.add("platform-" + PLATFORM);
+const MOD = PLATFORM === "mac" ? "⌘" : "Ctrl";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const api = {
+  async get(path) {
+    const r = await fetch(path, { headers: { "X-Token": TOKEN }, cache: "no-store" });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    return j;
+  },
+  async post(path, body, headers) {
+    const isJson = !(body instanceof Blob || body instanceof ArrayBuffer);
+    const r = await fetch(path, {
+      method: "POST", cache: "no-store",
+      headers: Object.assign({ "X-Token": TOKEN }, isJson ? { "Content-Type": "application/json" } : {}, headers || {}),
+      body: isJson ? JSON.stringify(body || {}) : body,
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    return j;
+  },
+};
+const fileUrl = (item, kind, download) =>
+  `/api/audio?item=${encodeURIComponent(item)}&kind=${kind}&t=${encodeURIComponent(TOKEN)}${download ? "&download=1" : ""}`;
+
+let state = null, settings = null, voices = [], items = [];
+const MODES = [
+  { id: "high", name: "Yüksək keyfiyyət", desc: "Ən təbii səs" },
+  { id: "normal", name: "Normal", desc: "Keyfiyyət və sürət balansı" },
+  { id: "fast", name: "Sürətli", desc: "Ən tez nəticə" },
+];
+const modeName = (id) => (MODES.find((m) => m.id === id) || MODES[1]).name;
+/* Seconds to voice `chars` characters in a mode on this computer (mirrors Perf.estimate on the server). */
+function estimate(chars, mode, loaded, speed) {
+  const p = state && state.perf;
+  if (!p || !chars) return null;
+  const speech = chars / p.cps / (speed || (settings && +$("speed").value) || 1);
+  const rtf = p.per_step * (p.modes[mode] || 16);
+  if (loaded == null) loaded = state.engine.state === "ready";
+  return speech * rtf + 1 + 0.03 * speech + (loaded ? 0 : p.load_seconds);
+}
+let lastJobStatus = null, lastJobId = null, pollTimer = null, saveTimer = null;
+const player = $("player");
+let playing = { id: null, kind: null };
+
+/* ------------------------------------------------------------ toast */
+let toastTimer;
+function toast(msg, isError) {
+  const t = $("toast");
+  t.textContent = msg; t.className = "toast" + (isError ? " error" : "");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add("hidden"), isError ? 6000 : 3200);
+}
+
+/* ------------------------------------------------------------ formatting */
+const fmtTime = (s) => {
+  if (s == null || !isFinite(s)) return "";
+  s = Math.max(0, Math.round(s));
+  const m = Math.floor(s / 60), r = s % 60;
+  return m ? `${m}:${String(r).padStart(2, "0")}` : `0:${String(r).padStart(2, "0")}`;
+};
+const fmtEta = (s) => {
+  if (s == null) return "";
+  if (s < 60) return `≈ ${Math.max(5, Math.round(s / 5) * 5)} san. qalıb`;
+  const m = Math.round(s / 60);
+  return m < 60 ? `≈ ${m} dəq. qalıb` : `≈ ${Math.floor(m / 60)} saat ${m % 60} dəq. qalıb`;
+};
+const fmtDur = (s) => {
+  if (s == null || !isFinite(s)) return "";
+  s = Math.max(1, s);
+  if (s < 60) return `≈ ${Math.max(5, Math.round(s / 5) * 5)} san`;
+  const m = Math.floor(s / 60), r = Math.round((s - m * 60) / 10) * 10;
+  if (m < 10) return r && r < 60 ? `≈ ${m} dəq ${r} san` : `≈ ${r >= 60 ? m + 1 : m} dəq`;
+  if (m < 60) return `≈ ${Math.round(s / 60)} dəq`;
+  return `≈ ${Math.floor(m / 60)} saat ${m % 60} dəq`;
+};
+const MONTHS = ["yan", "fev", "mar", "apr", "may", "iyn", "iyl", "avq", "sen", "okt", "noy", "dek"];
+const fmtDate = (iso) => {
+  const d = new Date(iso), now = new Date();
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === now.toDateString()) return `Bu gün, ${hm}`;
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return `Dünən, ${hm}`;
+  return `${d.getDate()} ${MONTHS[d.getMonth()]}${d.getFullYear() !== now.getFullYear() ? " " + d.getFullYear() : ""}, ${hm}`;
+};
+
+/* ------------------------------------------------------------ state polling */
+async function refresh() {
+  try {
+    state = await api.get("/api/state");
+  } catch (e) {
+    return schedule(2000);
+  }
+  render();
+  const busy = state.setup.state === "running" || (state.job && state.job.status === "running");
+  schedule(busy ? 700 : 3000);
+}
+function schedule(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(refresh, ms); }
+
+function render() {
+  $("app").classList.remove("booting");
+  const s = state, ready = s.ready && s.setup.state !== "running";
+  const welcome = ready && s.welcome;
+  $("setupView").classList.toggle("hidden", ready);
+  $("welcomeView").classList.toggle("hidden", !welcome);
+  $("mainView").classList.toggle("hidden", !ready || welcome);
+  $("actionBar").classList.toggle("hidden", !ready || welcome);
+
+  const chip = $("deviceChip");
+  const label = s.engine.label || s.hardware.accelerator_label || "";
+  chip.classList.toggle("ready", s.engine.state === "ready");
+  chip.classList.toggle("busy", s.engine.state === "loading" || s.setup.state === "running");
+  $("deviceText").textContent = s.engine.state === "ready" ? `Lokal · ${label}` :
+    s.engine.state === "loading" ? "Model yüklənir…" : `Lokal · ${label}`;
+
+  if (s.update) {
+    $("updateBanner").classList.remove("hidden");
+    $("updateText").textContent = `Yeni versiya mövcuddur: GöyAlma TTS ${s.update.version}. ${s.update.notes || ""}`;
+  }
+  if (!ready) renderSetup();
+  else if (welcome) renderWelcome();
+  else { onReady(); renderJob(); renderModes(); }
+}
+
+/* ------------------------------------------------------------ speed check + greeting */
+let benchRequested = false, greetSpan = null, greetAutoPlayed = false, recheck = false;
+const welcomePlayer = new Audio();
+welcomePlayer.preload = "auto";
+const PLAY_ICON = '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
+const PAUSE_ICON = '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
+function renderWelcome() {
+  const s = state, b = s.bench || { state: "idle" };
+  if (b.state === "idle" && !benchRequested) {
+    benchRequested = true;
+    api.post("/api/bench/start").then(() => schedule(200)).catch((e) => toast(e.message, true));
+  }
+  const order = ["prepare", "probe", "greeting"];
+  const titles = { prepare: "Səs modeli işə salınır", probe: "Kompüterin sürəti ölçülür",
+    greeting: "GöyAlma salamlaması hazırlanır" };
+  const cur = b.state === "done" ? order.length : Math.max(0, order.indexOf(b.stage));
+  $("wSteps").innerHTML = order.map((id, i) => {
+    const st = b.state === "done" || i < cur ? "done" : i === cur ? (b.state === "failed" ? "failed" : b.state === "running" ? "running" : "pending") : "pending";
+    let d = "";
+    if (id === "prepare" && st === "done" && s.engine.label) d = s.engine.label;
+    if (id === "greeting" && b.mode && (st === "running" || st === "done")) d = `«${modeName(b.mode)}» rejimində`;
+    return `<li class="step ${st}"><span class="icon"></span><div><div class="t">${titles[id]}</div>${d ? `<div class="d">${esc(d)}</div>` : ""}</div><span class="pct"></span></li>`;
+  }).join("");
+
+  let prog = b.progress || 0;
+  if (b.stage === "greeting" && b.state === "running" && b.eta_seconds != null) {
+    if (greetSpan == null || b.eta_seconds > greetSpan) greetSpan = Math.max(1, b.eta_seconds);
+    prog = 0.5 + 0.48 * (1 - b.eta_seconds / greetSpan);
+  }
+  const running = b.state === "running", done = b.state === "done", failed = b.state === "failed";
+  $("wProgress").classList.toggle("hidden", done);
+  $("wFill").style.width = `${Math.round(prog * 100)}%`;
+  $("wPct").textContent = `${Math.round(prog * 100)}%`;
+  $("wLabel").textContent = failed ? "Yoxlama tamamlanmadı" : running ? (titles[b.stage] || "Başlayır") + "…" : "Başlayır…";
+  $("wSub").textContent = !running ? "" : b.stage === "prepare" ? "Model yaddaşa yüklənir. Zəif kompüterdə bir neçə dəqiqə çəkə bilər." :
+    b.stage === "probe" ? "Qısa bir cümlə səsləndirilir və vaxtı ölçülür…" :
+    `Salamlama hazırlanır${b.eta_seconds != null ? ` · ${fmtEta(b.eta_seconds)}` : ""}`;
+
+  $("wTitle").textContent = done ? "Hər şey hazırdır!" : recheck ? "Kompüteriniz yenidən yoxlanılır" : "Son addım: kompüteriniz yoxlanılır";
+  $("wLead").textContent = done ? "Kompüterinizin sürəti ölçüldü və sizin üçün ən uyğun rejim seçildi. Salamlamanı dinləyin — bu, seçilən rejimdə hazırlanıb." :
+    "Proqram səsi kompüterinizdə ilk dəfə yaradır və sürətini ölçür. Nəticəyə görə sizin üçün ən uyğun rejim avtomatik seçiləcək. Bu, bir dəfə edilir.";
+
+  const greet = done && b.greeting;
+  $("wGreeting").classList.toggle("hidden", !greet);
+  if (greet) {
+    $("wGreetText").textContent = `«${s.greeting}»`;
+    if (!welcomePlayer.src) welcomePlayer.src = `/api/welcome-audio?t=${encodeURIComponent(TOKEN)}&v=${encodeURIComponent(b.started || "")}`;
+    if (!greetAutoPlayed) {
+      greetAutoPlayed = true;
+      welcomePlayer.play().catch(() => $("wPlay").classList.add("attention"));
+    }
+    $("wPlay").innerHTML = welcomePlayer.paused ? PLAY_ICON : PAUSE_ICON;
+  }
+  $("wResult").classList.toggle("hidden", !(done && s.perf));
+  if (done && s.perf) {
+    const minute = 60 * s.perf.cps;
+    $("wModes").innerHTML = MODES.map((m) => modeCard(m, s.perf.recommended, s.perf.recommended,
+      fmtDur(estimate(minute, m.id, true, 1)), true)).join("");
+  }
+  $("wError").classList.toggle("hidden", !failed);
+  $("wError").textContent = failed ? `${b.error || "Naməlum xəta"}\n\nYenidən yoxlaya və ya bu addımı keçə bilərsiniz (keçsəniz, vaxt təxminləri təqribi olacaq).` : "";
+  $("wRetry").classList.toggle("hidden", !failed);
+  $("wSkip").classList.toggle("hidden", !failed);
+  $("wContinue").classList.toggle("hidden", !done);
+}
+function modeCard(m, selected, recommended, sub, readonly) {
+  return `<${readonly ? "div" : "button"} class="mode${m.id === selected ? " selected" : ""}" data-v="${m.id}">
+    <div class="mode-top"><span class="mode-name">${esc(m.name)}</span>${m.id === recommended ? '<span class="badge">Tövsiyə olunan</span>' : ""}</div>
+    <div class="mode-desc">${esc(m.desc)}</div>
+    <div class="mode-eta">${esc(sub || "")}</div></${readonly ? "div" : "button"}>`;
+}
+$("wPlay").addEventListener("click", () => {
+  $("wPlay").classList.remove("attention");
+  welcomePlayer.paused ? welcomePlayer.play().catch(() => {}) : welcomePlayer.pause();
+});
+for (const ev of ["play", "pause", "ended"]) welcomePlayer.addEventListener(ev, () => {
+  $("wPlay").innerHTML = welcomePlayer.paused ? PLAY_ICON : PAUSE_ICON;
+});
+welcomePlayer.addEventListener("timeupdate", () => {
+  if (isFinite(welcomePlayer.duration)) $("wSeek").firstElementChild.style.width = `${(welcomePlayer.currentTime / welcomePlayer.duration) * 100}%`;
+});
+$("wSeek").addEventListener("click", (e) => {
+  const r = $("wSeek").getBoundingClientRect();
+  if (isFinite(welcomePlayer.duration)) { welcomePlayer.currentTime = ((e.clientX - r.left) / r.width) * welcomePlayer.duration; welcomePlayer.play().catch(() => {}); }
+});
+$("wContinue").addEventListener("click", async () => {
+  welcomePlayer.pause();
+  try {
+    await api.post("/api/bench/ack");
+    if (mainInit) await loadSettings();
+    schedule(50);
+  } catch (e) { toast(e.message, true); }
+});
+$("wRetry").addEventListener("click", () => {
+  greetSpan = null;
+  api.post("/api/bench/start").then(() => schedule(100)).catch((e) => toast(e.message, true));
+});
+$("wSkip").addEventListener("click", async () => {
+  try { await api.post("/api/bench/skip"); if (mainInit) await loadSettings(); schedule(50); } catch (e) { toast(e.message, true); }
+});
+
+/* mode picker (main view) */
+function renderModes() {
+  if (!settings || !state) return;
+  const chars = $("text").value.trim().length;
+  const p = state.perf, rec = p ? p.recommended : null;
+  const busy = isBusy();
+  $("modeList").innerHTML = MODES.map((m) => {
+    let sub = "";
+    if (p) sub = chars ? fmtDur(estimate(chars, m.id)) : `1 dəq. mətn ${fmtDur(estimate(60 * p.cps, m.id, true, 1))}`;
+    return modeCard(m, settings.quality, rec, sub, false);
+  }).join("");
+  for (const b of $("modeList").querySelectorAll("button")) b.disabled = busy;
+  const cpu = (state.engine.device || state.hardware.accelerator) === "cpu";
+  const note = state.on_battery && cpu && settings.quality !== "fast"
+    ? "Noutbuk batareyadan işləyir: «Sürətli» rejim daha tez bitir və enerjiyə qənaət edir." : "";
+  $("modeNote").textContent = note;
+  $("modeNote").classList.toggle("hidden", !note);
+}
+$("modeList").addEventListener("click", (e) => {
+  const b = e.target.closest("button.mode");
+  if (b && !isBusy()) setQuality(b.dataset.v);
+});
+
+/* ------------------------------------------------------------ setup view */
+let autoStarted = false;
+function renderSetup() {
+  const s = state, su = s.setup, hw = s.hardware;
+  $("hwGrid").innerHTML = [
+    ["Sistem", `${hw.os} ${hw.os_version ? hw.os_version.split(".").slice(0, 2).join(".") : ""}`],
+    ["Hesablama", hw.accelerator === "cuda" ? "NVIDIA GPU" : hw.accelerator === "mps" ? "Apple GPU" : "CPU"],
+    ["Yaddaş (RAM)", hw.ram_gb ? `${Math.round(hw.ram_gb)} GB` : "—"],
+    ["Boş disk", `${Math.round(hw.free_disk_gb)} GB`],
+  ].map(([k, v]) => `<div class="hw"><div class="k">${k}</div><div class="v" title="${esc(v)}">${esc(v)}</div></div>`).join("");
+  const warn = [];
+  if (!hw.supported) warn.push(hw.unsupported_reason);
+  if (hw.low_ram) warn.push(`Kompüterdə ${Math.round(hw.ram_gb)} GB RAM var. Rahat iş üçün 8 GB və ya daha çox tövsiyə olunur; proqram işləyəcək, amma yavaş ola bilər.`);
+  if (hw.supported && hw.accelerator === "cpu" && hw.os === "Windows")
+    warn.push("NVIDIA ekran kartı tapılmadı: səsləndirmə prosessorda (CPU) aparılacaq. İşləyir, amma GPU ilə müqayisədə xeyli yavaşdır.");
+  $("hwWarn").classList.toggle("hidden", !warn.length);
+  $("hwWarn").textContent = warn.join("\n\n");
+
+  $("steps").innerHTML = su.steps.map((st) => {
+    const pct = st.status === "running" && st.progress > 0 ? `${Math.round(st.progress * 100)}%` : "";
+    const showBar = st.status === "running" && (st.id === "model" || st.id === "torch" || st.id === "libs");
+    return `<li class="step ${st.status}"><span class="icon"></span>
+      <div><div class="t">${esc(st.title)}</div>${st.detail ? `<div class="d">${esc(st.detail)}</div>` : ""}
+      ${showBar ? `<div class="bar"><div class="fill" style="width:${Math.round(st.progress * 100)}%"></div></div>` : ""}</div>
+      <span class="pct">${st.status === "skipped" ? "hazırdır" : pct}</span></li>`;
+  }).join("");
+
+  const pct = Math.round(su.overall * 100);
+  $("overallFill").style.width = pct + "%";
+  $("overallPct").textContent = pct + "%";
+  const running = su.state === "running";
+  $("overallLabel").textContent = running ? "Quraşdırılır…" : su.state === "failed" ? "Quraşdırma tamamlanmadı" :
+    su.state === "cancelled" ? "Dayandırıldı" : su.state === "done" ? "Hazırdır" : "Quraşdırmaya hazırdır";
+  if (running) {
+    const gb = (b) => (b / 1e9).toFixed(2);
+    let sub = "Proqramı bağlamayın. Yükləmə kəsilsə, növbəti açılışda qaldığı yerdən davam edəcək.";
+    if (su.model_total && su.model_bytes) sub = `Model: ${gb(su.model_bytes)} / ${gb(su.model_total)} GB` +
+      (su.eta_seconds ? ` · ${fmtEta(su.eta_seconds)}` : "") + ". " + sub;
+    $("overallSub").textContent = sub;
+  }
+  $("setupError").classList.toggle("hidden", !(su.error && (su.state === "failed" || su.state === "cancelled")));
+  $("setupError").textContent = su.error || "";
+  $("setupError").className = "notice " + (su.state === "cancelled" ? "warn" : "error") + (su.error ? "" : " hidden");
+  $("setupStart").classList.toggle("hidden", running);
+  $("setupStart").disabled = !hw.supported;
+  $("setupStart").textContent = su.state === "failed" || su.state === "cancelled" ? "Yenidən cəhd et" : "Quraşdırmanı başlat";
+  $("setupCancel").classList.toggle("hidden", !running);
+
+  if (!autoStarted && su.state === "idle" && hw.supported) {
+    autoStarted = true;
+    startSetup();
+  }
+  if (su.state === "done" && s.ready) onReady();
+}
+async function startSetup() {
+  try { await api.post("/api/setup/start"); schedule(200); } catch (e) { toast(e.message, true); }
+}
+
+/* ------------------------------------------------------------ main view */
+let mainInit = false;
+async function onReady() {
+  if (mainInit) return;
+  mainInit = true;
+  await Promise.all([loadSettings(), loadVoices(), loadHistory()]);
+  render();
+}
+
+async function loadSettings() {
+  settings = await api.get("/api/settings");
+  const t = $("text");
+  if (!t.value) t.value = settings.draft || "";
+  for (const k of ["speed", "pause", "para_pause", "max_pause"]) $(k).value = settings[k];
+  $("numbers").checked = !!settings.numbers;
+  $("mp3").checked = !!settings.mp3;
+  setQuality(MODES.some((m) => m.id === settings.quality) ? settings.quality : "normal", false);
+  updateOutputs(); updateStats();
+}
+function saveSettings(immediate) {
+  clearTimeout(saveTimer);
+  const run = () => {
+    const body = {
+      speed: +$("speed").value, pause: +$("pause").value, para_pause: +$("para_pause").value, max_pause: +$("max_pause").value,
+      numbers: $("numbers").checked, mp3: $("mp3").checked, quality: settings.quality, voice: settings.voice, draft: $("text").value,
+    };
+    api.post("/api/settings", body).catch(() => {});
+  };
+  immediate ? run() : (saveTimer = setTimeout(run, 600));
+}
+function updateOutputs() {
+  const f = (v, u) => `${(+v).toFixed(2)}${u}`;
+  $("speedOut").textContent = f($("speed").value, "×");
+  $("pauseOut").textContent = f($("pause").value, " s");
+  $("para_pauseOut").textContent = f($("para_pause").value, " s");
+  $("max_pauseOut").textContent = +$("max_pause").value === 0 ? "sönülü" : f($("max_pause").value, " s");
+  const q = settings ? modeName(settings.quality) : "";
+  $("settingsSummary").textContent = `${f($("speed").value, "×")} · ${q}${$("numbers").checked ? " · rəqəmlər sözlə" : ""}`;
+}
+function setQuality(v, save = true) {
+  settings.quality = v;
+  updateOutputs();
+  renderModes();
+  if (save) saveSettings();
+}
+function updateStats() {
+  const text = $("text").value.trim();
+  const chars = text.length, words = text ? text.split(/\s+/).length : 0;
+  const secs = chars / ((state && state.perf && state.perf.cps) || 14.5) / (+$("speed").value || 1);
+  $("textStats").textContent = chars ? `${chars.toLocaleString("az")} simvol · ${words} söz · ≈ ${fmtTime(secs)} səs` : "0 simvol";
+  renderJob();
+  renderModes();
+}
+
+/* voices */
+async function loadVoices() {
+  voices = (await api.get("/api/voices")).voices;
+  if (!voices.find((v) => v.id === settings.voice)) settings.voice = "goyalma";
+  renderVoices();
+}
+function renderVoices() {
+  const list = $("voiceList");
+  list.innerHTML = "";
+  for (const v of voices) {
+    const card = el("div", "voice" + (v.id === settings.voice ? " selected" : ""));
+    card.innerHTML = `<div class="avatar">${v.builtin ? '<img src="logo.svg" alt="">' :
+      '<svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3"/></svg>'}</div>
+      <div style="min-width:0"><div class="name">${esc(v.name)}</div><div class="sub">${v.builtin ? "Standart" : "Öz səsiniz"}</div></div>
+      <button class="mini" data-act="listen" title="Nümunəni dinlə"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
+      ${v.builtin ? "" : '<button class="mini" data-act="del" title="Səsi sil"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>'}`;
+    card.addEventListener("click", (e) => {
+      const act = e.target.closest("button")?.dataset.act;
+      if (act === "listen") return playSample(v.id);
+      if (act === "del") return deleteVoice(v);
+      if (isBusy()) return;
+      settings.voice = v.id; renderVoices(); saveSettings();
+    });
+    list.appendChild(card);
+  }
+  const add = el("div", "voice add", `<div class="avatar"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></div><div class="name">Səs əlavə et</div>`);
+  add.addEventListener("click", openVoiceDialog);
+  list.appendChild(add);
+}
+function playSample(id) {
+  const key = "sample:" + id;
+  if (playing.id === key && !player.paused) return stopPlayer();
+  playUrl(`/api/voice-sample?id=${encodeURIComponent(id)}&t=${encodeURIComponent(TOKEN)}`, key, "sample");
+}
+async function deleteVoice(v) {
+  if (!confirm(`«${v.name}» səsi silinsin?`)) return;
+  try {
+    await api.post("/api/voices/delete", { id: v.id });
+    if (settings.voice === v.id) settings.voice = "goyalma";
+    await loadVoices(); saveSettings();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* voice dialog */
+function openVoiceDialog() {
+  $("vName").value = ""; $("vText").value = ""; $("vFile").value = ""; $("vConsent").checked = false;
+  $("vPreview").classList.add("hidden"); $("vError").classList.add("hidden");
+  $("voiceDialog").showModal();
+}
+$("vFile").addEventListener("change", () => {
+  const f = $("vFile").files[0];
+  if (!f) return;
+  $("vPreview").src = URL.createObjectURL(f);
+  $("vPreview").classList.remove("hidden");
+  if (!$("vName").value) $("vName").value = f.name.replace(/\.[^.]+$/, "").slice(0, 60);
+});
+$("vSave").addEventListener("click", async (e) => {
+  e.preventDefault();
+  const err = (m) => { $("vError").textContent = m; $("vError").classList.remove("hidden"); };
+  const f = $("vFile").files[0];
+  if (!f) return err("Səs faylını seçin.");
+  if ($("vText").value.trim().split(/\s+/).length < 3) return err("Nümunədə deyilən sözləri tam yazın.");
+  if (!$("vConsent").checked) return err("Davam etmək üçün razılıq qutusunu işarələyin.");
+  if (f.size > 40 * 2 ** 20) return err("Fayl çox böyükdür (maksimum 40 MB). 5–15 saniyəlik nümunə kifayətdir.");
+  $("vSave").disabled = true;
+  try {
+    const res = await api.post("/api/voices/upload", f, {
+      "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name),
+      "X-Voice-Name": encodeURIComponent($("vName").value.trim()), "X-Voice-Text": encodeURIComponent($("vText").value.trim()),
+    });
+    settings.voice = res.id;
+    await loadVoices(); saveSettings();
+    $("voiceDialog").close();
+    toast("Səs əlavə olundu. İlk səsləndirmədə nümunə yoxlanılacaq.");
+  } catch (ex) { err(ex.message); } finally { $("vSave").disabled = false; }
+});
+
+/* history */
+async function loadHistory() {
+  items = (await api.get("/api/history")).items;
+  renderHistory();
+}
+function renderHistory(freshId) {
+  const list = $("historyList");
+  $("historyCount").textContent = items.length ? `${items.length}` : "";
+  if (!items.length) {
+    list.innerHTML = `<div class="empty"><img src="logo.svg" alt=""><div>Hələ səs yaradılmayıb.</div>
+      <div class="small">Mətni yazın və <b>Səsləndir</b> düyməsini sıxın (${MOD} + Enter).</div></div>`;
+    return;
+  }
+  list.innerHTML = "";
+  for (const it of items) {
+    const card = el("div", "item" + (playing.id === it.id ? " playing" : "") + (it.id === freshId ? " fresh" : ""));
+    card.dataset.id = it.id;
+    const isPlaying = playing.id === it.id && !player.paused;
+    card.innerHTML = `
+      <div class="item-top">
+        <button class="play" data-act="play" title="Dinlə">${isPlaying ?
+          '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>' :
+          '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>'}</button>
+        <div class="item-meta">
+          <div class="item-title">${esc(fmtDate(it.date))} <span class="dur">${fmtTime(it.seconds)}</span></div>
+          <div class="item-sub">${esc(it.voice || "")}${it.suspect && it.suspect.length ? ` · <span class="warn-tag">yoxlayın: hissə ${it.suspect.join(", ")}</span>` : ""}</div>
+        </div>
+      </div>
+      <div class="item-text">${esc(it.preview)}</div>
+      <div class="seek" data-act="seek"><div class="fill"></div></div>
+      <div class="item-actions">
+        <button class="btn" data-act="raw" title="Emaldan əvvəlki xam səs (müqayisə üçün)">Xam səs</button>
+        <button class="btn" data-act="reveal">${PLATFORM === "mac" ? "Finder-də göstər" : "Qovluqda göstər"}</button>
+        <button class="btn" data-act="save" title="${it.mp3 ? "MP3 faylını yüklə" : "WAV faylını yüklə"}">Yüklə</button>
+        <button class="btn" data-act="reuse">Mətni götür</button>
+        <div class="spacer"></div>
+        <button class="btn danger" data-act="delete" title="Zibil qutusuna at">Sil</button>
+      </div>`;
+    if (playing.id === it.id && playing.kind === "raw") card.querySelector('[data-act="raw"]').classList.add("on");
+    card.addEventListener("click", (e) => onItemAction(e, it, card));
+    list.appendChild(card);
+  }
+}
+async function onItemAction(e, it, card) {
+  const target = e.target.closest("[data-act]");
+  if (!target) return;
+  const act = target.dataset.act;
+  try {
+    if (act === "play") {
+      if (playing.id === it.id && playing.kind === "voice") return player.paused ? player.play() : player.pause();
+      return playUrl(fileUrl(it.id, it.has_voice ? "voice" : "raw"), it.id, "voice");
+    }
+    if (act === "raw") {
+      if (playing.id === it.id && playing.kind === "raw") return stopPlayer();
+      return playUrl(fileUrl(it.id, "raw"), it.id, "raw");
+    }
+    if (act === "seek") {
+      if (playing.id !== it.id) await playUrl(fileUrl(it.id, "voice"), it.id, "voice");
+      const r = target.getBoundingClientRect();
+      const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+      const go = () => { if (isFinite(player.duration)) player.currentTime = frac * player.duration; };
+      return isFinite(player.duration) ? go() : player.addEventListener("loadedmetadata", go, { once: true });
+    }
+    if (act === "reveal") return api.post("/api/reveal", { item: it.id });
+    if (act === "save") { location.href = fileUrl(it.id, it.mp3 ? "mp3" : "voice", true); return; }
+    if (act === "reuse") {
+      const { text } = await api.get(`/api/text?item=${encodeURIComponent(it.id)}`);
+      if (isBusy()) return;
+      $("text").value = text; updateStats(); saveSettings(); toast("Mətn redaktora qaytarıldı.");
+      return;
+    }
+    if (act === "delete") {
+      if (!confirm("Bu səs zibil qutusuna atılsın?")) return;
+      if (playing.id === it.id) stopPlayer();
+      await api.post("/api/delete", { item: it.id });
+      card.style.opacity = ".3";
+      await loadHistory();
+    }
+  } catch (ex) { toast(ex.message, true); }
+}
+
+/* player */
+function playUrl(url, id, kind) {
+  player.src = url; playing = { id, kind };
+  renderHistory();
+  return player.play().catch(() => {});
+}
+function stopPlayer() { player.pause(); player.removeAttribute("src"); player.load(); playing = { id: null, kind: null }; renderHistory(); }
+player.addEventListener("timeupdate", () => {
+  if (!playing.id) return;
+  const card = document.querySelector(`.item[data-id="${CSS.escape(playing.id)}"] .seek .fill`);
+  if (card && isFinite(player.duration)) card.style.width = `${(player.currentTime / player.duration) * 100}%`;
+});
+player.addEventListener("ended", () => { playing = { id: null, kind: null }; renderHistory(); });
+player.addEventListener("pause", () => renderHistory());
+player.addEventListener("play", () => renderHistory());
+
+/* ------------------------------------------------------------ job */
+const isBusy = () => state && state.job && state.job.status === "running";
+function renderJob() {
+  if (!state || !$("generateBtn")) return;
+  const job = state.job, busy = isBusy();
+  $("generateBtn").classList.toggle("hidden", busy);
+  $("cancelBtn").classList.toggle("hidden", !busy);
+  $("generateBtn").disabled = !$("text").value.trim();
+  $("text").disabled = busy;
+  $("shortcutHint").textContent = busy ? "" : `${MOD} + Enter`;
+  const fill = $("jobFill");
+  if (busy) {
+    $("statusText").textContent = job.stage + (job.label ? ` — ${job.label}` : "");
+    $("statusEta").textContent = fmtEta(job.eta_seconds);
+    fill.style.width = `${Math.round(job.progress * 100)}%`;
+    fill.parentElement.classList.toggle("indeterminate", job.progress < 0.04);
+  } else {
+    fill.parentElement.classList.remove("indeterminate");
+    $("statusEta").textContent = "";
+    if (job && job.status === "failed") {
+      $("statusText").textContent = "Alınmadı";
+      fill.style.width = "0%";
+    } else if (job && job.status === "done") {
+      $("statusText").textContent = `Hazırdır · ${fmtTime(job.seconds)} səs, ${Math.round(job.elapsed || 0)} saniyəyə yaradıldı`;
+      fill.style.width = "100%";
+    } else if (job && job.status === "cancelled") {
+      $("statusText").textContent = "Dayandırıldı"; fill.style.width = "0%";
+    } else {
+      $("statusText").textContent = state.engine.state === "ready" ? "Hazırdır — səs modeli yaddaşdadır" : "Hazırdır";
+      fill.style.width = "0%";
+    }
+    const chars = $("text").value.trim().length;
+    const est = settings && chars ? estimate(chars, settings.quality) : null;
+    if (est != null) $("statusEta").textContent = `· ${modeName(settings.quality)}: təxmini ${fmtDur(est).replace("≈ ", "")}`;
+  }
+  // transitions
+  if (job && (job.id !== lastJobId || job.status !== lastJobStatus)) {
+    const was = lastJobStatus;
+    lastJobId = job.id; lastJobStatus = job.status;
+    if (was === "running" && job.status === "done") {
+      loadHistory().then(() => {
+        renderHistory(job.id);
+        const it = items.find((i) => i.id === job.id);
+        if (it) playUrl(fileUrl(it.id, "voice"), it.id, "voice");
+      });
+      if (job.suspect && job.suspect.length) toast(`Hazırdır. Hissə ${job.suspect.join(", ")} qeyri-adi sürətlə oxundu — dinləyib yoxlayın.`);
+    }
+    if (was === "running" && job.status === "failed") { toast(job.error || "Səsləndirmə alınmadı", true); loadHistory(); }
+    if (was === "running" || job.status === "running") renderModes();
+  }
+}
+async function generate() {
+  if (isBusy()) return;
+  const text = $("text").value.trim();
+  if (!text) return toast("Əvvəlcə mətn yazın.", true);
+  stopPlayer();
+  saveSettings(true);
+  try {
+    await api.post("/api/generate", {
+      text, voice: settings.voice, speed: +$("speed").value, pause: +$("pause").value, para_pause: +$("para_pause").value,
+      max_pause: +$("max_pause").value, quality: settings.quality, numbers: $("numbers").checked, mp3: $("mp3").checked,
+    });
+    lastJobStatus = "running";
+    schedule(150);
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ------------------------------------------------------------ events */
+$("generateBtn").addEventListener("click", generate);
+$("cancelBtn").addEventListener("click", () => api.post("/api/cancel").then(() => schedule(100)));
+$("setupStart").addEventListener("click", startSetup);
+$("setupCancel").addEventListener("click", () => api.post("/api/setup/cancel").then(() => schedule(100)));
+$("logsBtn").addEventListener("click", () => api.post("/api/open-logs"));
+$("aboutLogs").addEventListener("click", () => api.post("/api/open-logs"));
+$("aboutSite").addEventListener("click", () => api.post("/api/open-url", { url: state?.website || "https://www.itsgoyalma.com" }));
+$("updateBtn").addEventListener("click", () => state?.update && api.post("/api/open-url", { url: state.update.url }));
+$("aboutBench").addEventListener("click", async () => {
+  if (isBusy()) return toast("Səsləndirmə bitəndən sonra yoxlayın.", true);
+  $("aboutDialog").close();
+  greetSpan = null; greetAutoPlayed = false; recheck = true; welcomePlayer.removeAttribute("src");
+  try { await api.post("/api/bench/start"); schedule(100); } catch (e) { toast(e.message, true); }
+});
+$("openFolderBtn").addEventListener("click", () => api.post("/api/open-output"));
+$("aboutBtn").addEventListener("click", () => {
+  $("aboutVersion").textContent = `Versiya ${state?.version || ""}`;
+  $("aboutDevice").textContent = state ? (state.engine.label || state.hardware.accelerator_label) : "";
+  $("aboutMode").textContent = state && state.perf ? `${modeName(state.perf.recommended)}${state.perf.source === "default" ? " (təqribi)" : ""}` : "—";
+  $("aboutDialog").showModal();
+});
+$("text").addEventListener("input", () => { updateStats(); saveSettings(); });
+$("pasteBtn").addEventListener("click", async () => {
+  try {
+    const t = await navigator.clipboard.readText();
+    if (t) { $("text").value = t; updateStats(); saveSettings(); }
+  } catch { $("text").focus(); toast(`Yapışdırmaq üçün ${MOD} + V sıxın.`); }
+});
+$("clearBtn").addEventListener("click", () => { if (isBusy()) return; $("text").value = ""; updateStats(); saveSettings(); $("text").focus(); });
+for (const k of ["speed", "pause", "para_pause", "max_pause"])
+  $(k).addEventListener("input", () => { updateOutputs(); updateStats(); saveSettings(); });
+for (const k of ["numbers", "mp3"]) $(k).addEventListener("change", () => { updateOutputs(); saveSettings(); });
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); if (state?.ready) generate(); }
+  if (e.key === " " && document.activeElement === document.body && playing.id) { e.preventDefault(); player.paused ? player.play() : player.pause(); }
+});
+document.addEventListener("contextmenu", (e) => { if (!e.target.closest("textarea, input")) e.preventDefault(); });
+
+/* heartbeat: lets the local server stop when the window closes */
+setInterval(() => api.post("/api/ping").catch(() => {}), 5000);
+api.post("/api/ping").catch(() => {});
+refresh();

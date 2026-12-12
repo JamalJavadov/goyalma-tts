@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GöyAlma TTS</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app" class="booting">
+  <header class="topbar" id="topbar">
+    <div class="brand">
+      <img src="logo.svg" alt="" class="brand-logo">
+      <div class="brand-text">
+        <div class="brand-name">GöyAlma <span>TTS</span></div>
+        <div class="brand-sub">Azərbaycan dilində lokal səsləndirmə</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="chip" id="deviceChip" title="Səsləndirmə bu cihazda, internetsiz işləyir"><span class="dot"></span><span id="deviceText">Yoxlanılır…</span></div>
+      <button class="icon-btn" id="aboutBtn" title="Haqqında">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.5"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="banner hidden" id="updateBanner">
+    <span id="updateText"></span>
+    <button class="link-btn" id="updateBtn">Yüklə</button>
+  </div>
+
+  <!-- ===================================================== setup -->
+  <main class="setup hidden" id="setupView">
+    <section class="setup-card">
+      <div class="setup-hero">
+        <img src="logo.svg" alt="" class="hero-logo">
+        <div>
+          <h1>GöyAlma TTS-ə xoş gəlmisiniz</h1>
+          <p>Mətni öz kompüterinizdə, internetsiz, təbii Azərbaycan səsi ilə səsləndirin. İlk açılışda proqram
+            lazım olan hər şeyi özü yükləyir və quraşdırır. Bu bir dəfə edilir, sonra hər şey oflayn işləyir.</p>
+        </div>
+      </div>
+
+      <div class="hw-grid" id="hwGrid"></div>
+      <div class="notice warn hidden" id="hwWarn"></div>
+
+      <div class="overall">
+        <div class="overall-head">
+          <span id="overallLabel">Quraşdırmaya hazırdır</span>
+          <span id="overallPct">0%</span>
+        </div>
+        <div class="bar big"><div class="fill" id="overallFill"></div></div>
+        <div class="overall-sub" id="overallSub">Yüklənəcək: səs modeli ≈3.3 GB və səs kitabxanaları ≈1–4 GB. Sürətli internet ilə adətən 10–30 dəqiqə.</div>
+      </div>
+
+      <ol class="steps" id="steps"></ol>
+
+      <div class="notice error hidden" id="setupError"></div>
+
+      <div class="setup-actions">
+        <button class="btn ghost" id="logsBtn">Loqları aç</button>
+        <div class="spacer"></div>
+        <button class="btn ghost hidden" id="setupCancel">Dayandır</button>
+        <button class="btn primary" id="setupStart">Quraşdırmanı başlat</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================================================== speed check + greeting -->
+  <main class="setup hidden" id="welcomeView">
+    <section class="setup-card welcome-card">
+      <div class="setup-hero">
+        <img src="logo.svg" alt="" class="hero-logo">
+        <div>
+          <h1 id="wTitle">Son addım: kompüteriniz yoxlanılır</h1>
+          <p id="wLead">Proqram səsi kompüterinizdə ilk dəfə yaradır və sürətini ölçür. Nəticəyə görə sizin üçün ən uyğun
+            rejim avtomatik seçiləcək. Bu, bir dəfə edilir.</p>
+        </div>
+      </div>
+
+      <ol class="steps" id="wSteps"></ol>
+
+      <div class="overall" id="wProgress">
+        <div class="overall-head"><span id="wLabel">Başlayır…</span><span id="wPct">0%</span></div>
+        <div class="bar big"><div class="fill" id="wFill"></div></div>
+        <div class="overall-sub" id="wSub"></div>
+      </div>
+
+      <div class="greeting hidden" id="wGreeting">
+        <button class="play big" id="wPlay" title="Dinlə"></button>
+        <div class="greeting-body">
+          <div class="greeting-text" id="wGreetText"></div>
+          <div class="seek" id="wSeek"><div class="fill"></div></div>
+        </div>
+      </div>
+
+      <div class="hidden" id="wResult">
+        <div class="section-label">Sizin kompüter üçün rejimlər · 1 dəqiqəlik mətnin səsləndirilməsi</div>
+        <div class="mode-list result" id="wModes"></div>
+        <div class="overall-sub">Rejimi istənilən vaxt əsas ekrandakı «Rejim» bölməsindən dəyişə bilərsiniz.</div>
+      </div>
+
+      <div class="notice error hidden" id="wError"></div>
+
+      <div class="setup-actions">
+        <button class="btn ghost hidden" id="wSkip">Yoxlamadan keç</button>
+        <div class="spacer"></div>
+        <button class="btn primary hidden" id="wRetry">Yenidən yoxla</button>
+        <button class="btn primary large hidden" id="wContinue">Davam et</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================================================== main -->
+  <main class="workspace hidden" id="mainView">
+    <section class="panel editor">
+      <div class="panel-head">
+        <h2>Mətn</h2>
+        <span class="muted small" id="textStats">0 simvol</span>
+        <div class="spacer"></div>
+        <button class="btn small ghost" id="pasteBtn" title="Panodan yapışdır">Yapışdır</button>
+        <button class="btn small ghost" id="clearBtn">Təmizlə</button>
+      </div>
+      <textarea id="text" spellcheck="false" placeholder="Səsləndiriləcək mətni bura yazın və ya yapışdırın…
+
+Boş sətirlə ayrılan abzaslar arasında bir az uzun fasilə qoyulur."></textarea>
+
+      <div class="voices">
+        <div class="section-label">Səs</div>
+        <div class="voice-list" id="voiceList"></div>
+      </div>
+
+      <div class="modes">
+        <div class="section-label">Rejim</div>
+        <div class="mode-list" id="modeList"></div>
+        <div class="mode-note hidden" id="modeNote"></div>
+      </div>
+
+      <details class="settings" id="settingsBox">
+        <summary>
+          <span>Parametrlər</span>
+          <span class="muted small" id="settingsSummary"></span>
+        </summary>
+        <div class="settings-grid">
+          <label>Sürət</label>
+          <input type="range" id="speed" min="0.8" max="1.4" step="0.05">
+          <output id="speedOut"></output>
+
+          <label>Cümlə fasiləsi</label>
+          <input type="range" id="pause" min="0.1" max="0.8" step="0.05">
+          <output id="pauseOut"></output>
+
+          <label>Abzas fasiləsi</label>
+          <input type="range" id="para_pause" min="0.3" max="1.5" step="0.05">
+          <output id="para_pauseOut"></output>
+
+          <label title="Modelin öz daxilində yaratdığı bundan uzun boşluqlar bu uzunluğa qədər qısaldılır">Maks. boşluq</label>
+          <input type="range" id="max_pause" min="0" max="0.8" step="0.05">
+          <output id="max_pauseOut"></output>
+        </div>
+        <div class="toggles">
+          <label class="switch"><input type="checkbox" id="numbers"><span></span>Rəqəmləri sözlə oxu</label>
+          <label class="switch"><input type="checkbox" id="mp3"><span></span>MP3 də saxla</label>
+        </div>
+      </details>
+    </section>
+
+    <section class="panel history">
+      <div class="panel-head">
+        <h2>Səslər</h2>
+        <span class="muted small" id="historyCount"></span>
+        <div class="spacer"></div>
+        <button class="btn small ghost" id="openFolderBtn" title="Nəticələr qovluğunu aç">Qovluq</button>
+      </div>
+      <div class="history-list" id="historyList"></div>
+    </section>
+  </main>
+
+  <footer class="actionbar hidden" id="actionBar">
+    <div class="status">
+      <div class="status-line"><span id="statusText">Hazırdır</span><span class="muted" id="statusEta"></span></div>
+      <div class="bar"><div class="fill" id="jobFill"></div></div>
+    </div>
+    <span class="kbd muted small" id="shortcutHint"></span>
+    <button class="btn ghost hidden" id="cancelBtn">Dayandır</button>
+    <button class="btn primary large" id="generateBtn">
+      <svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>
+      Səsləndir
+    </button>
+  </footer>
+</div>
+
+<!-- ===================================================== voice dialog -->
+<dialog id="voiceDialog">
+  <form method="dialog" class="dialog">
+    <h3>Yeni səs əlavə et</h3>
+    <p class="muted">Proqram 5–15 saniyəlik nümunəyə əsasən həmin səslə danışır. Ən yaxşı nəticə: səs-küysüz otaq,
+      tam cümlələr, bir nəfərin səsi.</p>
+    <label class="field"><span>Səsin adı</span><input id="vName" maxlength="60" placeholder="Məsələn: Mənim səsim"></label>
+    <label class="field file">
+      <span>Səs faylı (WAV, MP3, M4A, FLAC, OGG)</span>
+      <input type="file" id="vFile" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aiff,.caf">
+    </label>
+    <audio id="vPreview" controls class="hidden"></audio>
+    <label class="field"><span>Nümunədə deyilən sözlər — söz-söz, dəqiq (yalnız ilk 15 saniyə)</span>
+      <textarea id="vText" rows="3" placeholder="Nümunədə nə deyilirsə, eynilə yazın…"></textarea></label>
+    <label class="check"><input type="checkbox" id="vConsent">
+      <span>Bu, mənim öz səsimdir və ya səs sahibinin açıq razılığı var. Başqasının səsini icazəsiz istifadə etməyəcəyəm.</span></label>
+    <div class="notice error hidden" id="vError"></div>
+    <div class="dialog-actions">
+      <button class="btn ghost" value="cancel" formnovalidate>Ləğv et</button>
+      <button class="btn primary" id="vSave" value="default">Əlavə et</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- ===================================================== about dialog -->
+<dialog id="aboutDialog">
+  <form method="dialog" class="dialog about">
+    <img src="logo.svg" alt="" class="about-logo">
+    <h3>GöyAlma TTS</h3>
+    <div class="muted" id="aboutVersion"></div>
+    <p>Azərbaycan dilində mətnləri səsləndirmək üçün <b>GöyAlma</b> tərəfindən hazırlanmış pulsuz proqram.
+      Səsləndirmə tamamilə sizin kompüterinizdə aparılır: mətniniz və səsiniz heç yerə göndərilmir.</p>
+    <div class="credits">
+      <div><b>Səs modeli:</b> LocalDoc/omnivoice-azerbaijani — CC BY-NC 4.0 (yalnız qeyri-kommersiya istifadəsi)</div>
+      <div><b>Əsas model:</b> OmniVoice, k2-fsa — Apache 2.0</div>
+      <div><b>Audio kodek:</b> Higgs Audio v2 Tokenizer</div>
+      <div><b>Hesablama:</b> <span id="aboutDevice"></span></div>
+      <div><b>Tövsiyə olunan rejim:</b> <span id="aboutMode">—</span></div>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn ghost" type="button" id="aboutLogs">Loqlar</button>
+      <button class="btn ghost" type="button" id="aboutSite">itsgoyalma.com</button>
+      <button class="btn ghost" type="button" id="aboutBench" title="Sürəti yenidən ölçüb ən uyğun rejimi seçir">Kompüteri yenidən yoxla</button>
+      <div class="spacer"></div>
+      <button class="btn primary" value="close">Bağla</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast hidden" id="toast"></div>
+<audio id="player" preload="none"></audio>
+<script src="app.js"></script>
+</body>
+</html>

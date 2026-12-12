@@ -1,0 +1,12 @@
+# build outputs and local tools
+dist/
+build/stage-mac/
+build/stage-win/
+.build-venv/
+__pycache__/
+*.pyc
+.DS_Store
+# third-party binaries: download them as described in vendor/README.md
+vendor/*.tar.gz
+vendor/*.zst
+vendor/vcredist/*.exe

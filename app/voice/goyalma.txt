@@ -1,0 +1,1 @@
+İki AI modelini düşün. Bir milyon giriş tokeninə hər ikisi üçün eyni qiymət yazılıb. Çıxışın da qiyməti eynidir. İndi ikisinə eyni on iki işi ver.

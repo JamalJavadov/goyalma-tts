@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" role="img" aria-label="GöyAlma TTS">
+  <defs>
+    <linearGradient id="tile" x1="185" y1="74" x2="830" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1D4299"/><stop offset=".5" stop-color="#06164D"/><stop offset="1" stop-color="#0B1220"/>
+    </linearGradient>
+    <linearGradient id="apple" x1="367" y1="304" x2="654" y2="778" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#89BEFF"/><stop offset=".5" stop-color="#347AFF"/><stop offset="1" stop-color="#1C4FD5"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="621" y1="202" x2="536" y2="309" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#DCEAFF"/><stop offset="1" stop-color="#69A8FF"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#tile)" stroke="#5279C2" stroke-opacity=".55" stroke-width="5"/>
+  <path fill="url(#apple)" d="M512 354Q449 327 391 327C271 327 217 448 268 583C310 695 367 783 425 783Q464 783 512 765Q560 783 599 783C657 783 714 695 756 583C807 448 753 327 633 327Q575 327 512 354Z"/>
+  <path fill="url(#leaf)" d="M514 308Q540 200 664 206Q633 318 514 308Z"/>
+  <g fill="#F8FAFF">
+    <rect x="397" y="515" width="30" height="90" rx="15"/>
+    <rect x="447" y="475" width="30" height="170" rx="15"/>
+    <rect x="497" y="440" width="30" height="240" rx="15"/>
+    <rect x="547" y="475" width="30" height="170" rx="15"/>
+    <rect x="597" y="515" width="30" height="90" rx="15"/>
+  </g>
+</svg>

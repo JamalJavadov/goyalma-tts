@@ -1,0 +1,20 @@
+GöyAlma TTS — Azərbaycan dilində lokal səsləndirmə
+GöyAlma tərəfindən hazırlanıb · www.itsgoyalma.com
+
+NECƏ İŞLƏYİR
+• Proqram mətni birbaşa sizin kompüterinizdə səsləndirir. Mətniniz və səsiniz heç bir serverə göndərilmir.
+• İlk açılışda proqram lazım olan hər şeyi özü yükləyir və quraşdırır: səs modeli (təxminən 3,3 GB) və səs kitabxanaları (1–4 GB). Bunun üçün bir dəfə internet lazımdır, sonra proqram internetsiz işləyir.
+• NVIDIA ekran kartı varsa, proqram onu avtomatik istifadə edir. Yoxdursa, səsləndirmə prosessorda (CPU) aparılır: işləyir, amma daha yavaşdır.
+• Tövsiyə: 64-bit Windows 10/11, 8 GB və daha çox RAM, 8 GB boş disk yeri.
+
+İMZA HAQQINDA
+Bu quraşdırma faylı ödənişli rəqəmsal sertifikatla imzalanmayıb. Buna görə Windows «Windows protected your PC» xəbərdarlığı göstərə bilər. «More info» → «Run anyway» seçərək davam edin.
+
+LİSENZİYALAR
+• GöyAlma TTS proqramı pulsuzdur.
+• Azərbaycan səs modeli: LocalDoc/omnivoice-azerbaijani, Creative Commons BY-NC 4.0 lisenziyası. Model yalnız qeyri-kommersiya məqsədləri üçün istifadə oluna bilər.
+• Əsas model: OmniVoice (k2-fsa), Apache 2.0. Audio kodek: Higgs Audio v2 Tokenizer.
+• Python Software Foundation License; PyTorch (BSD) və digər açıq mənbəli kitabxanalar öz lisenziyaları ilə.
+
+MƏSULİYYƏTLİ İSTİFADƏ
+Başqa bir şəxsin səsini yalnız onun açıq razılığı ilə istifadə edin. Proqramla yaradılan səsdən aldatma, saxtakarlıq və ya başqasını təqlid etmək üçün istifadə etmək qadağandır.
