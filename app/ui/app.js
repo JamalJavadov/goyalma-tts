@@ -520,6 +520,8 @@ function openVoiceDialog(target) {
   rec.clips = []; rec.idx = 0;
   setVMode("rec");
   renderRec();
+  $("rMicResult").textContent = ""; $("rMicResult").className = "mic-result";
+  refreshMics();
   $("voiceDialog").showModal();
 }
 $("voiceDialog").addEventListener("close", () => { if (rec.live) stopTake(true); stopClip(); });
@@ -607,21 +609,59 @@ function stopClip() {
   $("rPlay").textContent = "Dinlə";
 }
 
-async function startTake() {
-  stopClip(); vError("");
-  if (!navigator.mediaDevices?.getUserMedia) return vError("Bu pəncərədə mikrofon dəstəklənmir. «Fayl yüklə» rejimindən istifadə edin.");
-  if (!player.paused) player.pause();
+/* Microphone: the chosen input (remembered), raw signal without the browser's gain control, which would pump
+   the level inside a sentence. Takes are levelled in the app instead (levelTake). */
+const MIC_KEY = "goyalma-tts.mic";
+const TARGET_DB = -20, MAX_GAIN_DB = 45, MIN_SNR_DB = 15;   // capture is 32-bit float, so a big gain loses nothing
+function micError(e) {
+  const denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
+  return denied ? (PLATFORM === "mac"
+    ? "Mikrofona icazə verilməyib. Sistem Ayarları → Məxfilik və Təhlükəsizlik → Mikrofon bölməsində GöyAlma TTS-i aktiv edin, sonra proqramı yenidən açın."
+    : "Mikrofona icazə verilməyib. Windows Ayarları → Məxfilik → Mikrofon bölməsində masaüstü proqramlarına icazə verin və pəncərənin yuxarısındakı icazə sualına «İcazə ver» deyin.")
+    : "Mikrofon tapılmadı. Mikrofonun qoşulu olduğunu yoxlayın.";
+}
+async function openMic() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("Bu pəncərədə mikrofon dəstəklənmir. «Fayl yüklə» rejimindən istifadə edin.");
+  const base = { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  const id = localStorage.getItem(MIC_KEY);
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: id ? { ...base, deviceId: { exact: id } } : base });
   } catch (e) {
-    const denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
-    return vError(denied ? (PLATFORM === "mac"
-      ? "Mikrofona icazə verilməyib. Sistem Ayarları → Məxfilik və Təhlükəsizlik → Mikrofon bölməsində GöyAlma TTS-i aktiv edin, sonra proqramı yenidən açın."
-      : "Mikrofona icazə verilməyib. Windows Ayarları → Məxfilik → Mikrofon bölməsində masaüstü proqramlarına icazə verin və pəncərənin yuxarısındakı icazə sualına «İcazə ver» deyin.")
-      : "Mikrofon tapılmadı. Mikrofonun qoşulu olduğunu yoxlayın.");
+    if (id && e && e.name === "OverconstrainedError") {      // the remembered microphone is gone
+      localStorage.removeItem(MIC_KEY);
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: base }); } catch (e2) { throw new Error(micError(e2)); }
+    } else throw new Error(micError(e));
   }
+  refreshMics(stream);
+  return stream;
+}
+async function refreshMics(stream) {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  const sel = $("rMic");
+  const devs = (await navigator.mediaDevices.enumerateDevices().catch(() => [])).filter((d) => d.kind === "audioinput");
+  const current = stream?.getAudioTracks()[0]?.getSettings?.().deviceId || localStorage.getItem(MIC_KEY) || "";
+  sel.innerHTML = "";
+  const labelled = devs.filter((d) => d.label);
+  if (!labelled.length) {
+    sel.appendChild(el("option", "", "Sistemin mikrofonu")); sel.disabled = true; return;
+  }
+  for (const d of labelled) {
+    const o = el("option", "", esc(d.label.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)$/i, "")));
+    o.value = d.deviceId;
+    if (d.deviceId === current) o.selected = true;
+    sel.appendChild(o);
+  }
+  sel.disabled = !!rec.live;
+}
+$("rMic").addEventListener("change", () => {
+  localStorage.setItem(MIC_KEY, $("rMic").value);
+  $("rMicResult").textContent = ""; $("rMicResult").className = "mic-result";
+});
+
+/* One live capture from the microphone, drawn on the level meter; `done(samples, sampleRate)` on stop. */
+async function capture(onTick) {
+  const stream = await openMic();
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   await ctx.resume().catch(() => {});
   const src = ctx.createMediaStreamSource(stream);
@@ -637,35 +677,129 @@ async function startTake() {
     $("rMeter").classList.toggle("hot", peak > 0.98);
   };
   src.connect(node); node.connect(ctx.destination);
-  live.timer = setInterval(() => {
-    const s = (performance.now() - live.t0) / 1000;
-    $("rTime").textContent = fmtSec(s);
-    if (s >= REC_MAX_TAKE) stopTake(false);
-  }, 100);
+  live.timer = setInterval(() => onTick((performance.now() - live.t0) / 1000), 100);
+  live.finish = () => {
+    clearInterval(live.timer);
+    try { src.disconnect(); node.disconnect(); } catch (_) {}
+    stream.getTracks().forEach((t) => t.stop());
+    ctx.close().catch(() => {});
+    $("rMeter").style.width = "0%"; $("rMeter").classList.remove("hot");
+    let n = 0;
+    for (const c of live.chunks) n += c.length;
+    const all = new Float32Array(n);
+    n = 0;
+    for (const c of live.chunks) { all.set(c, n); n += c.length; }
+    return { samples: all, sr: ctx.sampleRate };
+  };
+  return live;
+}
+
+async function startTake() {
+  stopClip(); vError("");
+  if (!player.paused) player.pause();
+  let live;
+  try {
+    live = await capture((s) => { $("rTime").textContent = fmtSec(s); if (s >= REC_MAX_TAKE) stopTake(false); });
+  } catch (e) { return vError(e.message); }
   rec.live = live;
   $("rHint").className = "rec-hint live"; $("rHint").textContent = "Yazılır… Cümləni oxuyun, bitəndə düyməni basın.";
+  $("rMic").disabled = true; $("rMicTest").disabled = true;
   renderRec();
 }
 function stopTake(discard) {
   const live = rec.live;
   if (!live) return;
   rec.live = null;
-  clearInterval(live.timer);
-  try { live.src.disconnect(); live.node.disconnect(); } catch (_) {}
-  live.stream.getTracks().forEach((t) => t.stop());
-  const sr = live.ctx.sampleRate;
-  live.ctx.close().catch(() => {});
+  const { samples, sr } = live.finish();
+  $("rMic").disabled = false; $("rMicTest").disabled = false;
   if (discard) return;
-  let n = 0;
-  for (const c of live.chunks) n += c.length;
-  const all = new Float32Array(n);
-  n = 0;
-  for (const c of live.chunks) { all.set(c, n); n += c.length; }
-  rec.clips[rec.idx] = analyseTake(all, sr, rec.list[rec.idx].text);
+  rec.clips[rec.idx] = analyseTake(samples, sr, rec.list[rec.idx].text);
   renderRec();
 }
 
-/* Trim the silence around one take and judge it: loud enough, not clipped, the whole sentence read. */
+/* Microphone check: one second of silence (room noise), then a few words (speech level). */
+$("rMicTest").addEventListener("click", async () => {
+  if (rec.live) return;
+  stopClip(); vError("");
+  const out = $("rMicResult");
+  let live;
+  try {
+    live = await capture((s) => {
+      out.textContent = s < 1.2 ? "Susun… otağın səsi ölçülür" : "İndi adi səslə deyin: «Salam, bu mənim səsimdir»";
+      if (s >= 4.5) finish();
+    });
+  } catch (e) { out.className = "mic-result bad"; out.textContent = e.message; return; }
+  $("rMicTest").disabled = true; $("rBtn").disabled = true; $("rMic").disabled = true;
+  out.className = "mic-result live";
+  let done = false;
+  function finish() {
+    if (done) return;
+    done = true;
+    const { samples, sr } = live.finish();
+    $("rMicTest").disabled = false; $("rBtn").disabled = false; $("rMic").disabled = false;
+    const m = measure(samples, sr, Math.round(sr * 1.2));
+    const fix = PLATFORM === "mac" ? "Sistem Ayarları → Səs → Giriş bölməsində səviyyəni 70–80%-ə qaldırın"
+      : "Windows Ayarları → Səs → Giriş → Mikrofonun xüsusiyyətləri bölməsində səviyyəni 70–80%-ə qaldırın";
+    let cls = "ok", msg;
+    if (m.speech < m.noise + 8) { cls = "bad"; msg = "Danışıq eşidilmədi. Siyahıdan düzgün mikrofonu seçin və yenidən yoxlayın."; }
+    else if (m.peak >= 0.99) { cls = "bad"; msg = "Səs kəsilir, çox gurdur. Mikrofondan bir az uzaqlaşın və ya giriş səviyyəsini azaldın."; }
+    else if (m.speech - m.noise < MIN_SNR_DB) { cls = "bad"; msg = `Səs fondan zor seçilir (fərq ${Math.round(m.speech - m.noise)} dB). Mikrofona yaxınlaşın, otağı sakitləşdirin.`; }
+    else if (m.speech < -45) { cls = "warn"; msg = `Mikrofon çox zəif yazır. ${fix} və ya mikrofona 20–30 sm yaxınlaşın.`; }
+    else if (m.speech - m.noise < 25) { cls = "warn"; msg = "Yararlıdır, amma otaqda səs-küy var. Daha sakit yerdə nəticə daha təmiz olar."; }
+    else msg = "Mikrofon yaxşıdır. Eyni məsafədə qalıb cümlələri oxuyun.";
+    out.className = "mic-result " + cls;
+    out.textContent = `${msg}  (danışıq ${Math.round(m.speech)} dB, fon ${Math.round(m.noise)} dB)`;
+  }
+});
+
+/* Level of speech and of the room: median of loud frames after `skip` samples, and the quiet 10 % overall. */
+function measure(x, sr, skip) {
+  const hop = Math.round(sr * 0.02), frames = [];
+  let peak = 0;
+  for (let i = 0; i + hop <= x.length; i += hop) {
+    let s = 0;
+    for (let j = i; j < i + hop; j++) { s += x[j] * x[j]; if (Math.abs(x[j]) > peak) peak = Math.abs(x[j]); }
+    frames.push({ i, db: 10 * Math.log10(s / hop + 1e-12) });
+  }
+  const all = frames.map((f) => f.db).sort((a, b) => a - b);
+  const noise = all.length ? all[Math.floor(all.length * 0.1)] : -100;
+  const late = frames.filter((f) => f.i >= (skip || 0)).map((f) => f.db).sort((a, b) => b - a);
+  const loud = late.slice(0, Math.max(1, Math.floor(late.length * 0.3)));
+  return { noise, speech: loud.length ? loud[Math.floor(loud.length / 2)] : -100, peak };
+}
+
+/* Bring a take to TARGET_DB and lift short dips (head turned away, a fading word ending) by at most 6 dB;
+   loud parts are never turned down, so the emphasis of questions and exclamations stays. */
+function levelTake(y, frames, hop, gate, level) {
+  const gain = Math.min(MAX_GAIN_DB, TARGET_DB - level);
+  const env = new Float32Array(frames.length);
+  for (let k = 0; k < frames.length; k++) {
+    let s = 0, n = 0;
+    for (let j = Math.max(0, k - 7); j <= Math.min(frames.length - 1, k + 7); j++) if (frames[j] > gate) { s += frames[j]; n++; }
+    env[k] = n ? s / n : level;
+  }
+  const lift = new Float32Array(frames.length);
+  for (let k = 0; k < frames.length; k++) lift[k] = Math.max(0, Math.min(6, level - 3 - env[k]));
+  const smooth = new Float32Array(frames.length);
+  for (let k = 0; k < frames.length; k++) {
+    let s = 0, n = 0;
+    for (let j = Math.max(0, k - 5); j <= Math.min(frames.length - 1, k + 5); j++) { s += lift[j]; n++; }
+    smooth[k] = s / n;
+  }
+  const out = new Float32Array(y.length);
+  let peak = 0;
+  for (let i = 0; i < y.length; i++) {
+    const f = Math.min(frames.length - 1, Math.floor(i / hop));
+    const g = Math.pow(10, (gain + smooth[f]) / 20);
+    out[i] = y[i] * g;
+    if (Math.abs(out[i]) > peak) peak = Math.abs(out[i]);
+  }
+  if (peak > 0.95) for (let i = 0; i < out.length; i++) out[i] *= 0.95 / peak;
+  return { samples: out, gain };
+}
+
+/* Trim the silence around one take, judge it by how clearly the voice stands out from the room (not by its raw
+   loudness: quiet but clean takes are fine), then level it so every take sounds alike. */
 function analyseTake(x, sr, text) {
   const hop = Math.round(sr * 0.02), frames = [];
   for (let i = 0; i + hop <= x.length; i += hop) {
@@ -673,29 +807,40 @@ function analyseTake(x, sr, text) {
     for (let j = i; j < i + hop; j++) s += x[j] * x[j];
     frames.push(10 * Math.log10(s / hop + 1e-12));
   }
-  const clip = { samples: new Float32Array(0), sr, text, seconds: 0, ok: false, problem: "", note: "" };
+  const clip = { samples: new Float32Array(0), sr, text, seconds: 0, ok: false, problem: "", note: "", snr: 0 };
   if (frames.length < 10) { clip.problem = "Yazı çox qısadır. Düyməni basıb cümləni tam oxuyun."; return clip; }
   const sorted = frames.slice().sort((a, b) => a - b);
   const floor = sorted[Math.floor(sorted.length * 0.1)], top = sorted[sorted.length - 1];
   const gate = Math.max(floor + 10, top - 38);
   let a = frames.findIndex((f) => f > gate), b = frames.length - 1;
   while (b > a && frames[b] <= gate) b--;
-  const start = Math.max(0, (a - 6) * hop), end = Math.min(x.length, (b + 11) * hop);   // 0.12 s before, 0.2 s after
-  const y = x.slice(start, end);
+  const fa = Math.max(0, a - 6), fb = Math.min(frames.length, b + 11);          // 0.12 s before, 0.2 s after
+  const y = x.slice(fa * hop, Math.min(x.length, fb * hop));
   let peak = 0;
   for (let i = 0; i < y.length; i++) peak = Math.max(peak, Math.abs(y[i]));
   const speech = frames.slice(a, b + 1).filter((f) => f > gate).sort((p, q) => p - q);
   const level = speech.length ? speech[Math.floor(speech.length / 2)] : -100;
+  const snr = level - floor;
   const voiced = (b - a + 1) * hop / sr;
   const rate = text.replace(/\s/g, "").length / Math.max(voiced, 0.1);
-  clip.samples = y; clip.seconds = y.length / sr; clip.level = level;
-  if (a < 0 || top - floor < 12 || voiced < 1.0) clip.problem = "Səs eşidilmədi. Mikrofonun düzgün seçildiyini yoxlayın və cümləni yenidən oxuyun.";
-  else if (level < -45) clip.problem = "Səs çox zəifdir. Mikrofona bir az yaxınlaşın və yenidən oxuyun.";
+  const fix = PLATFORM === "mac" ? "Sistem Ayarları → Səs → Giriş bölməsində səviyyəni qaldırın" : "Windows səs ayarlarında mikrofonun səviyyəsini qaldırın";
+  clip.snr = snr;
+  if (a < 0 || top - floor < 12 || voiced < 1.0) clip.problem = floor > -60
+    ? "Danışıq fondakı səs-küydən seçilmir. Mikrofona yaxınlaşın və ya daha sakit yerdə oxuyun."
+    : "Səs eşidilmədi. Siyahıdan düzgün mikrofonu seçin və cümləni yenidən oxuyun.";
   else if (peak >= 0.99) clip.problem = "Səs çox ucadır, kəsilir. Mikrofondan bir az uzaqlaşın və ya daha sakit danışın.";
+  else if (snr < MIN_SNR_DB) clip.problem = "Səs fondan zor seçilir. Mikrofona yaxınlaşın və ya daha sakit yerdə oxuyun.";
+  else if (TARGET_DB - level > MAX_GAIN_DB) clip.problem = `Mikrofon həddindən artıq zəif yazır. ${fix} və ya mikrofona yaxınlaşın.`;
   else if (rate > 24) clip.problem = "Cümlə tam oxunmayıb kimi görünür. Cümləni əvvəldən axıra qədər oxuyun.";
   else if (rate < 6) clip.problem = "Yazıda uzun fasilə və ya artıq danışıq var. Yalnız ekrandakı cümləni oxuyun.";
-  else if (floor > -50) clip.note = "Arxa fonda səs-küy eşidilir. Mümkünsə daha sakit yerdə yazın, nəticə daha təmiz olar.";
+  else if (snr < 25) clip.note = "Arxa fonda səs-küy eşidilir. Mümkünsə daha sakit yerdə yazın, nəticə daha təmiz olar.";
+  else if (TARGET_DB - level > 18) clip.note = `Səs zəif yazılıb, proqram onu avtomatik gücləndirdi. Daha təmiz nəticə üçün: ${fix}.`;
   clip.ok = !clip.problem;
+  if (clip.ok) {
+    const lv = levelTake(y, frames.slice(fa, fb), hop, gate, level);
+    clip.samples = lv.samples;
+  } else clip.samples = y;
+  clip.seconds = clip.samples.length / sr;
   return clip;
 }
 
@@ -719,7 +864,7 @@ function wavBlob(parts, sr, gap) {
    order, with their exact text. */
 function referenceOf(group) {
   const takes = rec.list.map((it, i) => ({ it, c: rec.clips[i], i })).filter((t) => t.it.group === group && t.c?.ok);
-  const score = (c) => (c.note ? 10 : 0) + Math.abs(c.level + 22) / 4;
+  const score = (c) => (c.note ? 10 : 0) - c.snr / 5;           // clean takes first
   const use = [];
   let seconds = 0;
   for (const t of takes.slice().sort((a, b) => score(a.c) - score(b.c))) {
