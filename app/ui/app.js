@@ -345,6 +345,8 @@ async function loadSettings() {
   for (const k of ["speed", "pause", "para_pause", "max_pause"]) $(k).value = settings[k];
   $("numbers").checked = !!settings.numbers;
   $("mp3").checked = !!settings.mp3;
+  $("intonation").checked = settings.intonation !== false;
+  $("notify").checked = settings.notify !== false;
   setQuality(MODES.some((m) => m.id === settings.quality) ? settings.quality : "normal", false);
   updateOutputs(); updateStats();
 }
@@ -354,6 +356,7 @@ function saveSettings(immediate) {
     const body = {
       speed: +$("speed").value, pause: +$("pause").value, para_pause: +$("para_pause").value, max_pause: +$("max_pause").value,
       numbers: $("numbers").checked, mp3: $("mp3").checked, quality: settings.quality, voice: settings.voice, draft: $("text").value,
+      intonation: $("intonation").checked, notify: $("notify").checked,
     };
     api.post("/api/settings", body).catch(() => {});
   };
@@ -396,20 +399,22 @@ function renderVoices() {
     const card = el("div", "voice" + (v.id === settings.voice ? " selected" : ""));
     card.innerHTML = `<div class="avatar">${v.builtin ? '<img src="logo.svg" alt="">' :
       '<svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3"/></svg>'}</div>
-      <div style="min-width:0"><div class="name">${esc(v.name)}</div><div class="sub">${v.builtin ? "Standart" : "Öz səsiniz"}</div></div>
+      <div style="min-width:0"><div class="name">${esc(v.name)}</div><div class="sub">${v.builtin ? "Standart" : (v.styles || []).length ? "İntonasiyalı səs" : "Öz səsiniz"}</div></div>
       <button class="mini" data-act="listen" title="Nümunəni dinlə"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
+      ${v.builtin ? "" : `<button class="mini" data-act="tone" title="${(v.styles || []).length ? "İntonasiya nümunələrini yenidən yaz" : "Sual və nida intonasiyası əlavə et"}"><svg viewBox="0 0 24 24"><path d="M9 9a3 3 0 1 1 4 2.8c-.6.3-1 .9-1 1.6V15M12 19h.01"/></svg></button>`}
       ${v.builtin ? "" : '<button class="mini" data-act="del" title="Səsi sil"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>'}`;
     card.addEventListener("click", (e) => {
       const act = e.target.closest("button")?.dataset.act;
       if (act === "listen") return playSample(v.id);
       if (act === "del") return deleteVoice(v);
+      if (act === "tone") return isBusy() ? toast("Səsləndirmə bitəndən sonra yazın.", true) : openVoiceDialog(v);
       if (isBusy()) return;
       settings.voice = v.id; renderVoices(); saveSettings();
     });
     list.appendChild(card);
   }
   const add = el("div", "voice add", `<div class="avatar"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></div><div class="name">Səs əlavə et</div>`);
-  add.addEventListener("click", openVoiceDialog);
+  add.addEventListener("click", () => openVoiceDialog());
   list.appendChild(add);
 }
 function playSample(id) {
@@ -429,22 +434,51 @@ async function deleteVoice(v) {
 /* voice dialog */
 /* Guided recording: the app shows short everyday sentences, the user reads each one, and the takes are joined
    into one reference of at most ~14.5 s (the engine uses only the first 15 s). The transcript is therefore exact. */
-const REC_SENTENCES = [
-  "Bu gün sənə çox maraqlı bir şey göstərmək istəyirəm.",
-  "Hər səhər bir fincan çay içib işə başlayıram.",
-  "Yeni proqramı yoxladım, nəticə gözlədiyimdən yaxşı çıxdı.",
-  "Qışda Bakının küləyi adamı lap üşüdür.",
-  "Gəl bunu birlikdə, yavaş-yavaş öyrənək.",
-  "Kompüter özü yazır, biz isə sadəcə yoxlayırıq.",
-  "Dostum dünən mənə gözəl bir məsləhət verdi.",
-  "Bu üsul həm sürətlidir, həm də çox rahatdır.",
-  "Axşam evə qayıdanda yolda xeyli tıxac olur.",
-  "Şəkildəki rənglər həyatdakından daha parlaq görünür.",
-  "Mən bu işi ilk dəfə edəndə çox həyəcanlanmışdım.",
-  "Sənin fikrin mənim üçün həmişə önəmlidir.",
-];
-const REC_COUNT = 3, REC_MAX_TOTAL = 14.5, REC_MAX_TAKE = 15, REC_GAP = 0.3;
-const rec = { list: [], pool: [], clips: [], idx: 0, live: null, audio: null };
+/* Ten takes: four plain sentences become the main sample (the cleanest that fit in ~14.5 s), then two of each
+   intonation type become that type's own sample, used for questions and exclamations (textplan.sentence_style). */
+const REC_GROUPS = {
+  main: { name: "Nəqli cümlə", count: 4, hint: "Adi danışığınızla, sakit və aydın oxuyun.", pool: [
+    "Bu gün sənə çox maraqlı bir şey göstərmək istəyirəm.",
+    "Hər səhər bir fincan çay içib işə başlayıram.",
+    "Yeni proqramı yoxladım, nəticə gözlədiyimdən yaxşı çıxdı.",
+    "Qışda Bakının küləyi adamı lap üşüdür.",
+    "Gəl bunu birlikdə, yavaş-yavaş öyrənək.",
+    "Kompüter özü yazır, biz isə sadəcə yoxlayırıq.",
+    "Dostum dünən mənə gözəl bir məsləhət verdi.",
+    "Bu üsul həm sürətlidir, həm də çox rahatdır.",
+    "Axşam evə qayıdanda yolda xeyli tıxac olur.",
+    "Şəkildəki rənglər həyatdakından daha parlaq görünür.",
+    "Mən bu işi ilk dəfə edəndə çox həyəcanlanmışdım.",
+    "Sənin fikrin mənim üçün həmişə önəmlidir.",
+  ] },
+  yn: { name: "Bəli/xeyr sualı", count: 2, hint: "Həqiqətən soruşurmuş kimi oxuyun: səs sonda, «-mı, -mi» hissəciyində qalxır.", pool: [
+    "Bu proqramı artıq özün yoxlamısanmı?",
+    "Sabah axşam bizə gələ biləcəksənmi?",
+    "Bu səs sənə tanış gəlirmi?",
+    "Bütün bunları özün hazırlamısanmı?",
+    "Yeni versiyanı artıq yükləmisənmi?",
+    "Bu fikir sənə də maraqlı gəlirmi?",
+  ] },
+  wh: { name: "Xüsusi sual", count: 2, hint: "Sual sözünü vurğulayıb təbii soruşun: səs sonda enir.", pool: [
+    "Bəs bu proqram necə işləyir?",
+    "Niyə hamı bu barədə danışır?",
+    "Sən bunu harada öyrənmisən?",
+    "Bu nəticə nə qədər vaxt apardı?",
+    "Hansı variant sənə daha çox xoş gəlir?",
+    "Bu fikir sənin ağlına nə vaxt gəldi?",
+  ] },
+  ex: { name: "Nida", count: 2, hint: "Təəccüb və ya sevinclə, canlı oxuyun.", pool: [
+    "Bu, həqiqətən möhtəşəm bir nəticədir!",
+    "Vay, buna heç inana bilmirəm!",
+    "Bu dəfə hər şey əla alındı!",
+    "Nə gözəl iş görmüsən, afərin!",
+    "Gəl, indi bunu özün də sına!",
+    "Bu qədər sürətli olacağını heç gözləmirdim!",
+  ] },
+};
+const REC_MAX_TOTAL = 14.5, REC_MAX_TAKE = 15, REC_GAP = 0.3, REC_STYLE_MIN = 2.5;
+const rec = { list: [], pool: {}, clips: [], idx: 0, live: null, audio: null };
+const groupName = (g) => REC_GROUPS[g].name;
 let vMode = "rec";
 
 const fmtSec = (s) => s.toFixed(1).replace(".", ",") + " s";
@@ -463,11 +497,26 @@ function setVMode(mode) {
 }
 for (const b of document.querySelectorAll("[data-vmode]")) b.addEventListener("click", () => setVMode(b.dataset.vmode));
 
-function openVoiceDialog() {
+const INTRO_NEW = "Sakit otaqda 10 qısa cümlə oxuyun: 4 nəqli cümlə, sonra suallar və nidalar. Mətni yazmaq lazım deyil. " +
+  "Sual və nida nümunələri sayəsində belə cümlələr sizin intonasiyanızla səslənir.";
+/* With `target` (an existing custom voice) only the question and exclamation takes are recorded and added to it. */
+function openVoiceDialog(target) {
+  rec.target = target && target.id ? target : null;
   $("vName").value = ""; $("vText").value = ""; $("vFile").value = ""; $("vConsent").checked = false;
   $("vPreview").classList.add("hidden");
-  const shuffled = REC_SENTENCES.slice().sort(() => Math.random() - 0.5);
-  rec.list = shuffled.slice(0, REC_COUNT); rec.pool = shuffled.slice(REC_COUNT);
+  $("vTitle").textContent = rec.target ? `İntonasiya nümunələri: ${rec.target.name}` : "Yeni səs əlavə et";
+  $("vSeg").classList.toggle("hidden", !!rec.target);
+  $("vNameField").classList.toggle("hidden", !!rec.target);
+  $("rIntro").textContent = rec.target
+    ? "6 qısa cümlə oxuyun: 2 bəli/xeyr sualı, 2 xüsusi sual və 2 nida. Səsi əlavə etdiyiniz otaqda və eyni mikrofonla yazın, onda tembr eyni qalır."
+    : INTRO_NEW;
+  rec.list = []; rec.pool = {};
+  for (const [g, def] of Object.entries(REC_GROUPS)) {
+    if (rec.target && g === "main") continue;
+    const shuffled = def.pool.slice().sort(() => Math.random() - 0.5);
+    rec.list.push(...shuffled.slice(0, def.count).map((text) => ({ text, group: g })));
+    rec.pool[g] = shuffled.slice(def.count);
+  }
   rec.clips = []; rec.idx = 0;
   setVMode("rec");
   renderRec();
@@ -475,21 +524,27 @@ function openVoiceDialog() {
 }
 $("voiceDialog").addEventListener("close", () => { if (rec.live) stopTake(true); stopClip(); });
 
+const mainDone = () => rec.list.every((it, i) => it.group !== "main" || rec.clips[i]?.ok);
+const firstOpen = () => { const i = rec.list.findIndex((_, k) => !rec.clips[k]?.ok); return i < 0 ? rec.list.length - 1 : i; };
 function renderRec() {
-  const clip = rec.clips[rec.idx], live = !!rec.live;
+  const clip = rec.clips[rec.idx], live = !!rec.live, item = rec.list[rec.idx], open = firstOpen();
   $("rSteps").innerHTML = "";
-  rec.list.forEach((_, i) => {
+  rec.list.forEach((it, i) => {
+    if (i && it.group !== rec.list[i - 1].group) $("rSteps").appendChild(el("span", "rec-sep"));
     const c = rec.clips[i];
     const dot = el("button", "rec-step" + (i === rec.idx ? " current" : "") + (c?.ok ? " done" : c ? " bad" : ""),
       c?.ok ? "✓" : String(i + 1));
-    dot.type = "button";
-    dot.disabled = live || (i > rec.idx && !rec.clips[i - 1]?.ok);
-    dot.addEventListener("click", () => { stopClip(); rec.idx = i; renderRec(); });
+    dot.type = "button"; dot.title = groupName(it.group);
+    dot.disabled = live || i > open;
+    dot.addEventListener("click", () => { stopClip(); rec.idx = i; vError(""); renderRec(); });
     $("rSteps").appendChild(dot);
   });
-  $("rLabel").textContent = `Cümlə ${rec.idx + 1} / ${rec.list.length}`;
-  $("rSentence").textContent = rec.list[rec.idx];
-  $("rSwap").disabled = live || rec.pool.length === 0;
+  const inGroup = rec.list.filter((it) => it.group === item.group);
+  const pos = rec.list.slice(0, rec.idx + 1).filter((it) => it.group === item.group).length;
+  $("rLabel").textContent = `${groupName(item.group)} · ${pos} / ${inGroup.length}  —  ümumi ${rec.idx + 1} / ${rec.list.length}`;
+  $("rGroupHint").textContent = REC_GROUPS[item.group].hint;
+  $("rSentence").textContent = item.text;
+  $("rSwap").disabled = live || !(rec.pool[item.group] || []).length;
   $("rBtn").classList.toggle("on", live);
   $("rBtn").setAttribute("aria-label", live ? "Dayandır" : "Yazmağa başla");
   $("rPlay").disabled = live || !clip;
@@ -497,25 +552,40 @@ function renderRec() {
   const last = rec.idx === rec.list.length - 1;
   $("rNext").classList.toggle("hidden", last);
   $("rNext").disabled = live || !clip?.ok;
+  const next = rec.list[rec.idx + 1];
+  $("rNext").textContent = next && next.group !== item.group ? `Növbəti: ${groupName(next.group).toLowerCase()}` : "Növbəti cümlə";
   if (!live) {
     $("rTime").textContent = clip ? fmtSec(clip.seconds) : "0,0 s";
     $("rMeter").style.width = "0%";
-    $("rHint").textContent = !clip ? "Düyməni basın, cümləni oxuyun, sonra yenə basın."
-      : clip.ok ? (last ? "Hazırdır. Aşağıdan «Əlavə et» düyməsini basın." : "Yaxşıdır. Növbəti cümləyə keçin.")
-      : "Bu yazını yenidən yazın.";
+    let hint = "Düyməni basın, cümləni oxuyun, sonra yenə basın.";
+    if (clip && !clip.ok) hint = "Bu yazını yenidən yazın.";
+    else if (clip && last) hint = "Hazırdır. Aşağıdan «Əlavə et» düyməsini basın.";
+    else if (clip && next.group !== item.group && item.group === "main")
+      hint = "Əsas nümunə hazırdır. İndi sual və nida cümlələri: onlar sualların düzgün intonasiyası üçündür.";
+    else if (clip) hint = "Yaxşıdır. Növbəti cümləyə keçin.";
+    $("rHint").textContent = hint;
     $("rHint").className = "rec-hint" + (clip ? (clip.ok ? " ok" : " bad") : "");
     if (clip) vError(clip.problem || clip.note || "", !clip.problem);
   }
   updateSaveButton();
 }
 function updateSaveButton() {
-  $("vSave").disabled = vMode === "rec" && !(rec.clips.length === rec.list.length && rec.clips.every((c) => c?.ok));
+  const save = $("vSave");
+  if (vMode !== "rec") { save.disabled = false; save.textContent = "Əlavə et"; return; }
+  const all = rec.list.length && rec.list.every((_, i) => rec.clips[i]?.ok);
+  if (rec.target) {
+    save.disabled = !!rec.live || !Object.keys(REC_GROUPS).some((g) => g !== "main" && (referenceOf(g)?.seconds || 0) >= REC_STYLE_MIN);
+    save.textContent = "Əlavə et"; return;
+  }
+  save.disabled = !mainDone() || !!rec.live;
+  save.textContent = mainDone() && !all ? "İntonasiyasız əlavə et" : "Əlavə et";
 }
 
 $("rSwap").addEventListener("click", () => {
-  if (!rec.pool.length) return;
-  rec.pool.push(rec.list[rec.idx]);
-  rec.list[rec.idx] = rec.pool.shift();
+  const item = rec.list[rec.idx], pool = rec.pool[item.group];
+  if (!pool?.length) return;
+  pool.push(item.text);
+  rec.list[rec.idx] = { text: pool.shift(), group: item.group };
   rec.clips[rec.idx] = undefined;
   vError(""); renderRec();
 });
@@ -591,7 +661,7 @@ function stopTake(discard) {
   const all = new Float32Array(n);
   n = 0;
   for (const c of live.chunks) { all.set(c, n); n += c.length; }
-  rec.clips[rec.idx] = analyseTake(all, sr, rec.list[rec.idx]);
+  rec.clips[rec.idx] = analyseTake(all, sr, rec.list[rec.idx].text);
   renderRec();
 }
 
@@ -618,7 +688,7 @@ function analyseTake(x, sr, text) {
   const level = speech.length ? speech[Math.floor(speech.length / 2)] : -100;
   const voiced = (b - a + 1) * hop / sr;
   const rate = text.replace(/\s/g, "").length / Math.max(voiced, 0.1);
-  clip.samples = y; clip.seconds = y.length / sr;
+  clip.samples = y; clip.seconds = y.length / sr; clip.level = level;
   if (a < 0 || top - floor < 12 || voiced < 1.0) clip.problem = "Səs eşidilmədi. Mikrofonun düzgün seçildiyini yoxlayın və cümləni yenidən oxuyun.";
   else if (level < -45) clip.problem = "Səs çox zəifdir. Mikrofona bir az yaxınlaşın və yenidən oxuyun.";
   else if (peak >= 0.99) clip.problem = "Səs çox ucadır, kəsilir. Mikrofondan bir az uzaqlaşın və ya daha sakit danışın.";
@@ -645,16 +715,35 @@ function wavBlob(parts, sr, gap) {
   });
   return new Blob([buf], { type: "audio/wav" });
 }
-/* The recorded reference: takes in order while they fit in REC_MAX_TOTAL seconds, with their exact text. */
-function recordedVoice() {
+/* One reference from takes of a group: the cleanest takes that fit in REC_MAX_TOTAL seconds, kept in reading
+   order, with their exact text. */
+function referenceOf(group) {
+  const takes = rec.list.map((it, i) => ({ it, c: rec.clips[i], i })).filter((t) => t.it.group === group && t.c?.ok);
+  const score = (c) => (c.note ? 10 : 0) + Math.abs(c.level + 22) / 4;
   const use = [];
   let seconds = 0;
-  for (const c of rec.clips) {
-    const next = seconds + (use.length ? REC_GAP : 0) + c.seconds;
-    if (use.length && next > REC_MAX_TOTAL) break;
-    use.push(c); seconds = next;
+  for (const t of takes.slice().sort((a, b) => score(a.c) - score(b.c))) {
+    const next = seconds + (use.length ? REC_GAP : 0) + t.c.seconds;
+    if (use.length && next > REC_MAX_TOTAL) continue;
+    use.push(t); seconds = next;
   }
-  return { blob: wavBlob(use.map((c) => c.samples), use[0].sr, REC_GAP), text: use.map((c) => c.text).join(" "), seconds };
+  if (!use.length) return null;
+  use.sort((a, b) => a.i - b.i);
+  return { blob: wavBlob(use.map((t) => t.c.samples), use[0].c.sr, REC_GAP), text: use.map((t) => t.c.text).join(" "), seconds };
+}
+
+async function uploadStyles(vid) {
+  let styled = 0;
+  for (const g of Object.keys(REC_GROUPS).filter((g) => g !== "main")) {
+    const ref = referenceOf(g);
+    if (!ref || ref.seconds < REC_STYLE_MIN) continue;
+    try {
+      await api.post("/api/voices/style", ref.blob, { "Content-Type": "application/octet-stream",
+        "X-Voice-Id": vid, "X-Voice-Style": g, "X-Voice-Text": encodeURIComponent(ref.text) });
+      styled++;
+    } catch (ex) { toast(`${groupName(g)} nümunəsi saxlanmadı: ${ex.message}`, true); }
+  }
+  return styled;
 }
 
 $("vFile").addEventListener("change", () => {
@@ -668,10 +757,23 @@ $("vSave").addEventListener("click", async (e) => {
   e.preventDefault();
   const err = (m) => vError(m);
   let body, filename, text;
+  if (vMode === "rec" && rec.target) {
+    if (rec.live) return err("Əvvəlcə yazını dayandırın.");
+    if (!$("vConsent").checked) return err("Davam etmək üçün razılıq qutusunu işarələyin.");
+    $("vSave").disabled = true;
+    try {
+      const styled = await uploadStyles(rec.target.id);
+      if (!styled) return err("Heç bir intonasiya nümunəsi saxlanmadı.");
+      await loadVoices();
+      $("voiceDialog").close();
+      toast(`«${rec.target.name}» səsinə ${styled} intonasiya nümunəsi əlavə olundu.`);
+    } catch (ex) { err(ex.message); } finally { updateSaveButton(); }
+    return;
+  }
   if (vMode === "rec") {
     if (rec.live) return err("Əvvəlcə yazını dayandırın.");
-    if (!(rec.clips.length === rec.list.length && rec.clips.every((c) => c?.ok))) return err("Hər üç cümləni oxuyun.");
-    const voice = recordedVoice();
+    if (!mainDone()) return err("Əvvəlcə dörd nəqli cümlənin hamısını oxuyun.");
+    const voice = referenceOf("main");
     body = voice.blob; filename = "recorded.wav"; text = voice.text;
     if (!$("vName").value.trim()) $("vName").value = "Mənim səsim";
   } else {
@@ -688,10 +790,12 @@ $("vSave").addEventListener("click", async (e) => {
       "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(filename),
       "X-Voice-Name": encodeURIComponent($("vName").value.trim()), "X-Voice-Text": encodeURIComponent(text),
     });
+    const styled = vMode === "rec" ? await uploadStyles(res.id) : 0;
     settings.voice = res.id;
     await loadVoices(); saveSettings();
     $("voiceDialog").close();
-    toast("Səs əlavə olundu. İlk səsləndirmədə nümunə yoxlanılacaq.");
+    toast(styled ? `Səs ${styled} intonasiya nümunəsi ilə əlavə olundu. İlk səsləndirmədə nümunələr yoxlanılacaq.`
+      : "Səs əlavə olundu. İlk səsləndirmədə nümunə yoxlanılacaq.");
   } catch (ex) { err(ex.message); } finally { updateSaveButton(); }
 });
 
@@ -874,6 +978,9 @@ function renderJob() {
   if (job && (job.id !== lastJobId || job.status !== lastJobStatus)) {
     const was = lastJobStatus;
     lastJobId = job.id; lastJobStatus = job.status;
+    if (was === "running" && job.status === "done")
+      notifyUser("Səs hazırdır", `${fmtTime(job.seconds)} səs · ${snippet($("text").value)}`);
+    if (was === "running" && job.status === "failed") notifyUser("Səsləndirmə alınmadı", job.error || "Yenidən cəhd edin.");
     if (was === "running" && job.status === "done") {
       loadHistory().then(() => {
         renderHistory(job.id);
@@ -886,16 +993,37 @@ function renderJob() {
     if (was === "running" || job.status === "running") renderModes();
   }
 }
+/* "Səs hazırdır" notification: the Mac app shows a system notification through its native shell; the Windows
+   (Edge) window uses the browser's Notification API, which Windows shows as a normal notification. */
+const nativeNotify = window.webkit?.messageHandlers?.notify;
+function notifyPermission() {
+  if (!$("notify").checked) return;
+  if (nativeNotify) return nativeNotify.postMessage({ type: "permission" });
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
+}
+function notifyUser(title, body) {
+  if (!$("notify").checked) return;
+  if (nativeNotify) return nativeNotify.postMessage({ type: "notify", title, body });
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const n = new Notification(title, { body, icon: "logo.svg", tag: "goyalma-tts" });
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch (_) {}
+}
+const snippet = (t) => { t = String(t || "").replace(/\s+/g, " ").trim(); return t.length > 70 ? t.slice(0, 68) + "…" : t; };
+
 async function generate() {
   if (isBusy()) return;
   const text = $("text").value.trim();
   if (!text) return toast("Əvvəlcə mətn yazın.", true);
   stopPlayer();
+  notifyPermission();
   saveSettings(true);
   try {
     await api.post("/api/generate", {
       text, voice: settings.voice, speed: +$("speed").value, pause: +$("pause").value, para_pause: +$("para_pause").value,
       max_pause: +$("max_pause").value, quality: settings.quality, numbers: $("numbers").checked, mp3: $("mp3").checked,
+      intonation: $("intonation").checked,
     });
     lastJobStatus = "running";
     schedule(150);
@@ -934,7 +1062,8 @@ $("pasteBtn").addEventListener("click", async () => {
 $("clearBtn").addEventListener("click", () => { if (isBusy()) return; $("text").value = ""; updateStats(); saveSettings(); $("text").focus(); });
 for (const k of ["speed", "pause", "para_pause", "max_pause"])
   $(k).addEventListener("input", () => { updateOutputs(); updateStats(); saveSettings(); });
-for (const k of ["numbers", "mp3"]) $(k).addEventListener("change", () => { updateOutputs(); saveSettings(); });
+for (const k of ["numbers", "mp3", "intonation", "notify"]) $(k).addEventListener("change", () => { updateOutputs(); saveSettings(); });
+$("notify").addEventListener("change", notifyPermission);
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); if (state?.ready) generate(); }
   if (e.key === " " && document.activeElement === document.body && playing.id) { e.preventDefault(); player.paused ? player.play() : player.pause(); }

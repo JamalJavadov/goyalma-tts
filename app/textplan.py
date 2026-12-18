@@ -261,6 +261,33 @@ def ending(text: str) -> str:
     return m.group(1) if m else "."
 
 
+# Question words of Azerbaijani "special" (wh-) questions, with their common case forms. A question with one of
+# them falls at its end; a yes/no question (usually with -mı/-mi/-mu/-mü) rises, so they get different samples.
+WH_WORDS = {
+    "nə", "nəyi", "nəyə", "nədə", "nədən", "nəyin", "nələr", "nələri", "niyə", "nəçün", "nədir",
+    "necə", "neçə", "neçənci", "neçəyə", "hansı", "hansını", "hansına", "hansında", "hansından", "hansının",
+    "kim", "kimi", "kimə", "kimdə", "kimdən", "kimin", "kimlər", "hara", "harada", "haradan", "haraya", "haranı",
+    "haranın", "haçan", "hanı", "nəyimiz",
+}
+WH_ROOTS = ("kim", "hara", "hansı", "neçə", "necə", "niyə", "nədir", "nədən")   # kimsən, haralısan, neçədir…
+
+
+def sentence_style(chunk: str) -> str:
+    """Intonation type of a chunk, judged by its last sentence: "yn" yes/no question, "wh" question with a
+    question word, "ex" exclamation, "" plain statement (and anything else)."""
+    text = chunk.strip().rstrip("\"“”«»)' ")
+    if not text:
+        return ""
+    end = text[-1]
+    if end not in "?!":
+        return ""
+    last = re.split(r"(?<=[.!?…])\s+", text)[-1]
+    if end == "!":
+        return "ex"
+    words = re.findall(r"[^\W\d_]+", last.lower().replace("i̇", "i"))
+    return "wh" if any(w in WH_WORDS or (w.startswith(WH_ROOTS) and not w.startswith("kimya")) for w in words) else "yn"
+
+
 def chunks(paragraph: str):
     """Yield chunk texts of one paragraph: one sentence each, tiny sentences joined to a neighbour."""
     units = []

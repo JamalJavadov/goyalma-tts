@@ -3,9 +3,11 @@
 // native window. Everything runs on this Mac; the server only listens on 127.0.0.1.
 import AppKit
 import UniformTypeIdentifiers
+import UserNotifications
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
+                         WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     var window: NSWindow!
     var webView: WKWebView!
     var server: Process?
@@ -13,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var loading: NSView!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
         buildMenu()
         buildWindow()
         startServer()
@@ -34,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         config.mediaTypesRequiringUserActionForPlayback = []
+        config.userContentController.add(self, name: "notify")
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -253,6 +257,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                  type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
         let local = "http://\(origin.host):\(origin.port)" == self.origin
         decisionHandler(local && type == .microphone ? .grant : .deny)
+    }
+
+    // MARK: notifications ("Səs hazırdır")
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "notify", message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.host == "127.0.0.1",
+              let body = message.body as? [String: Any] else { return }
+        let center = UNUserNotificationCenter.current()
+        if body["type"] as? String == "permission" {
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            return
+        }
+        if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+        let content = UNMutableNotificationContent()
+        content.title = String((body["title"] as? String ?? "GöyAlma TTS").prefix(120))
+        content.body = String((body["body"] as? String ?? "").prefix(300))
+        content.sound = .default
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            if self.window.isMiniaturized { self.window.deminiaturize(nil) }
+            self.window.makeKeyAndOrderFront(nil)
+        }
+        completionHandler()
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }

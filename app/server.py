@@ -34,7 +34,8 @@ DEFAULT_VOICE = {"id": "goyalma", "name": "GöyAlma səsi", "audio": str(APP_DIR
 ITEM_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(?:-[0-9]+)?$")
 VOICE_RE = re.compile(r"^[a-f0-9]{12}$")
 DEFAULT_SETTINGS = {"speed": 1.0, "pause": 0.35, "para_pause": 0.7, "max_pause": 0.25, "quality": "normal",
-                    "numbers": True, "mp3": True, "voice": "goyalma", "draft": ""}
+                    "numbers": True, "mp3": True, "voice": "goyalma", "draft": "", "intonation": True, "notify": True}
+STYLES = ("yn", "wh", "ex")   # yes/no question, question with a question word, exclamation (textplan.sentence_style)
 
 # Quality modes: the same model with fewer or more refinement steps. Generation time grows linearly
 # with the step count (measured: 8 → 16 → 32 steps ≈ 1× → 2× → 4×).
@@ -174,10 +175,32 @@ class Voices:
         return [v for v in read_json(self.index, []) if (self.dir / v.get("file", "")).is_file()]
 
     def all(self):
-        return [DEFAULT_VOICE] + [dict(v, audio=str(self.dir / v["file"]), builtin=False) for v in self.custom()]
+        out = [DEFAULT_VOICE]
+        for v in self.custom():
+            styles = {k: {"audio": str(self.dir / s["file"]), "text": s["text"]}
+                      for k, s in (v.get("styles") or {}).items() if k in STYLES and (self.dir / s.get("file", "")).is_file()}
+            out.append(dict(v, audio=str(self.dir / v["file"]), builtin=False, styles=styles))
+        return out
 
     def get(self, vid):
         return next((v for v in self.all() if v["id"] == vid), None)
+
+    def add_style(self, vid, style, data, text):
+        """Store one intonation sample (WAV recorded in the app) of a custom voice, replacing an older one."""
+        if style not in STYLES:
+            raise ValueError("Naməlum intonasiya növü.")
+        text = " ".join(text.split())
+        if len(text) < 8 or len(data) < 20000:
+            raise ValueError("İntonasiya nümunəsi çox qısadır.")
+        with self.lock:
+            items = read_json(self.index, [])
+            v = next((v for v in items if v["id"] == vid), None)
+            if not v:
+                raise ValueError("Səs tapılmadı.")
+            file = f"{vid}-{style}.wav"
+            (self.dir / file).write_bytes(data)
+            v.setdefault("styles", {})[style] = {"file": file, "text": text}
+            write_json(self.index, items)
 
     def add(self, name, filename, data, text):
         ext = Path(filename).suffix.lower()
@@ -199,6 +222,8 @@ class Voices:
             for v in items:
                 if v["id"] == vid:
                     (self.dir / v["file"]).unlink(missing_ok=True)
+                    for st in (v.get("styles") or {}).values():
+                        (self.dir / st.get("file", "-")).unlink(missing_ok=True)
             write_json(self.index, keep)
 
 
@@ -520,6 +545,7 @@ class App:
         if not voice:
             raise ValueError("Səs tapılmadı.")
         opts = {k: body.get(k, self.settings.get(k)) for k in DEFAULT_SETTINGS if k != "draft"}
+        styles = (voice.get("styles") or {}) if opts.get("intonation", True) else {}
         speed = min(1.6, max(0.7, float(opts["speed"])))
         pause = min(1.2, max(0.05, float(opts["pause"])))
         para_pause = min(2.0, max(0.1, float(opts["para_pause"])))
@@ -546,7 +572,8 @@ class App:
                         "error": "", "started": time.time(), "chars": len(text), "eta_seconds": None,
                         "eta_until": time.time() + predicted, "predicted": round(predicted, 1), "mode": mode}
         command = {"cmd": "generate", "id": jid, "text": text, "out_dir": str(folder),
-                   "voice": {"name": voice["name"], "audio": voice["audio"], "text": voice["text"]},
+                   "voice": {"name": voice["name"], "audio": voice["audio"], "text": voice["text"]}
+                            | ({"styles": styles} if styles else {}),
                    "speed": speed, "pause": pause, "para_pause": para_pause, "max_pause": max_pause,
                    "steps": steps, "numbers": bool(opts["numbers"]), "mp3": bool(opts["mp3"])}
         threading.Thread(target=self._run_job, args=(command, folder, mode, speed), daemon=True, name="job").start()
@@ -819,7 +846,8 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/settings":
                 return self._json(app.settings)
             if url.path == "/api/voices":
-                return self._json({"voices": [{k: v[k] for k in ("id", "name", "builtin")} | {"text": v["text"]}
+                return self._json({"voices": [{k: v[k] for k in ("id", "name", "builtin")}
+                                              | {"text": v["text"], "styles": sorted(v.get("styles") or {})}
                                               for v in app.voices.all()]})
             if url.path == "/api/text":
                 folder = app.item_folder(query.get("item", [""])[0])
@@ -861,10 +889,16 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         if not self._token_ok({}):
             return self._error("token", 403)
-        if url.path != "/api/voices/upload" and not (self.headers.get("Content-Type") or "").startswith("application/json"):
+        if url.path not in ("/api/voices/upload", "/api/voices/style") and not (self.headers.get("Content-Type") or "").startswith("application/json"):
             return self._error("content-type", 415)
         app = self.app
         try:
+            if url.path == "/api/voices/style":
+                data = self._body(limit=10 << 20)
+                app.voices.add_style(urllib.parse.unquote(self.headers.get("X-Voice-Id", "")),
+                                     urllib.parse.unquote(self.headers.get("X-Voice-Style", "")), data,
+                                     urllib.parse.unquote(self.headers.get("X-Voice-Text", "")))
+                return self._json({"ok": True})
             if url.path == "/api/voices/upload":
                 data = self._body(limit=40 << 20)
                 name = urllib.parse.unquote(self.headers.get("X-Voice-Name", ""))

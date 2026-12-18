@@ -237,6 +237,19 @@ class Engine:
         self.prompts[digest] = prompt
         return prompt
 
+    def prompt_for(self, voice, chunk):
+        """The prompt for one chunk: the voice's intonation sample for its sentence type (question, exclamation)
+        when the voice has one, otherwise the main sample. Returns (prompt, style used)."""
+        style = textplan.sentence_style(chunk)
+        ref = (voice.get("styles") or {}).get(style) if style else None
+        if ref:
+            try:
+                return self.prompt(ref), style
+            except Exception as exc:     # a bad intonation sample must not stop the job
+                print(f"[engine] intonation sample {style} unusable ({exc})", file=sys.stderr, flush=True)
+                voice.setdefault("styles", {}).pop(style, None)
+        return self.prompt(voice), ""
+
     # ------------------------------------------------------------ generate
     def generate(self, job):
         """Voice a whole text. Every finished chunk is saved under out_dir/parts, so a job that stops
@@ -282,6 +295,7 @@ class Engine:
                 continue
             emit("progress", id=job["id"], done=n, total=len(plan), label=chunk[:80],
                  chars_done=chars_done, chars_total=chars_total, model_seconds=round(model_seconds, 2))
+            prompt, style = self.prompt_for(job["voice"], chunk)
             target = self.target_seconds(chunk, prompt, speed)
             inner = textplan.inner_pause_seconds(chunk) / speed
             best = None
@@ -293,7 +307,7 @@ class Engine:
                 length = None if target is None else target * (1.0, 1.06, 0.95, 1.1)[attempt % 4]
                 audio, took = self.synth(chunk, prompt, speed, steps, length)
                 if self.reloads != seen:
-                    prompt = self.prompt(job["voice"])
+                    prompt, style = self.prompt_for(job["voice"], chunk)
                 model_seconds += took
                 gen_audio += len(audio) / sr
                 trimmed, cut_in, cut_out = audio_post.clean_edges(audio, sr, chunk)
@@ -314,7 +328,7 @@ class Engine:
             cap = max(float(max_pause) if max_pause else 0.5, needed)
             capped, removed = audio_post.cap_pauses(best["audio"], sr, cap)
             sf.write(str(part), capped, sr, subtype="FLOAT")
-            entry = {"paragraph": pi, "text": chunk, "pause_before": pause, "seed": best["seed"],
+            entry = {"paragraph": pi, "text": chunk, "pause_before": pause, "seed": best["seed"], "style": style,
                      "target_seconds": None if target is None else round(target, 2),
                      "chars_per_second": best["rate"], "rate_ok": best["ok"], "longest_gap": best["gap"],
                      "pause_removed_seconds": round(removed, 2), "edge_cut_seconds": best["edges"],
