@@ -1,7 +1,7 @@
 {
   "name": "GöyAlma TTS",
-  "version": "1.3.0",
-  "build": "2026-12-12",
+  "version": "1.4.0",
+  "build": "2026-12-18",
   "runtime": {
     "python": "3.12.16",
     "torch": "2.8.0",

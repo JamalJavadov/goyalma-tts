@@ -427,11 +427,236 @@ async function deleteVoice(v) {
 }
 
 /* voice dialog */
+/* Guided recording: the app shows short everyday sentences, the user reads each one, and the takes are joined
+   into one reference of at most ~14.5 s (the engine uses only the first 15 s). The transcript is therefore exact. */
+const REC_SENTENCES = [
+  "Bu gün sənə çox maraqlı bir şey göstərmək istəyirəm.",
+  "Hər səhər bir fincan çay içib işə başlayıram.",
+  "Yeni proqramı yoxladım, nəticə gözlədiyimdən yaxşı çıxdı.",
+  "Qışda Bakının küləyi adamı lap üşüdür.",
+  "Gəl bunu birlikdə, yavaş-yavaş öyrənək.",
+  "Kompüter özü yazır, biz isə sadəcə yoxlayırıq.",
+  "Dostum dünən mənə gözəl bir məsləhət verdi.",
+  "Bu üsul həm sürətlidir, həm də çox rahatdır.",
+  "Axşam evə qayıdanda yolda xeyli tıxac olur.",
+  "Şəkildəki rənglər həyatdakından daha parlaq görünür.",
+  "Mən bu işi ilk dəfə edəndə çox həyəcanlanmışdım.",
+  "Sənin fikrin mənim üçün həmişə önəmlidir.",
+];
+const REC_COUNT = 3, REC_MAX_TOTAL = 14.5, REC_MAX_TAKE = 15, REC_GAP = 0.3;
+const rec = { list: [], pool: [], clips: [], idx: 0, live: null, audio: null };
+let vMode = "rec";
+
+const fmtSec = (s) => s.toFixed(1).replace(".", ",") + " s";
+function vError(m, warn) {
+  const box = $("vError");
+  box.textContent = m || ""; box.classList.toggle("hidden", !m); box.classList.toggle("warn", !!warn); box.classList.toggle("error", !warn);
+}
+function setVMode(mode) {
+  if (rec.live) stopTake(true);
+  vMode = mode;
+  for (const b of document.querySelectorAll("[data-vmode]")) b.classList.toggle("on", b.dataset.vmode === mode);
+  $("vRecPane").classList.toggle("hidden", mode !== "rec");
+  $("vFilePane").classList.toggle("hidden", mode !== "file");
+  vError("");
+  updateSaveButton();
+}
+for (const b of document.querySelectorAll("[data-vmode]")) b.addEventListener("click", () => setVMode(b.dataset.vmode));
+
 function openVoiceDialog() {
   $("vName").value = ""; $("vText").value = ""; $("vFile").value = ""; $("vConsent").checked = false;
-  $("vPreview").classList.add("hidden"); $("vError").classList.add("hidden");
+  $("vPreview").classList.add("hidden");
+  const shuffled = REC_SENTENCES.slice().sort(() => Math.random() - 0.5);
+  rec.list = shuffled.slice(0, REC_COUNT); rec.pool = shuffled.slice(REC_COUNT);
+  rec.clips = []; rec.idx = 0;
+  setVMode("rec");
+  renderRec();
   $("voiceDialog").showModal();
 }
+$("voiceDialog").addEventListener("close", () => { if (rec.live) stopTake(true); stopClip(); });
+
+function renderRec() {
+  const clip = rec.clips[rec.idx], live = !!rec.live;
+  $("rSteps").innerHTML = "";
+  rec.list.forEach((_, i) => {
+    const c = rec.clips[i];
+    const dot = el("button", "rec-step" + (i === rec.idx ? " current" : "") + (c?.ok ? " done" : c ? " bad" : ""),
+      c?.ok ? "✓" : String(i + 1));
+    dot.type = "button";
+    dot.disabled = live || (i > rec.idx && !rec.clips[i - 1]?.ok);
+    dot.addEventListener("click", () => { stopClip(); rec.idx = i; renderRec(); });
+    $("rSteps").appendChild(dot);
+  });
+  $("rLabel").textContent = `Cümlə ${rec.idx + 1} / ${rec.list.length}`;
+  $("rSentence").textContent = rec.list[rec.idx];
+  $("rSwap").disabled = live || rec.pool.length === 0;
+  $("rBtn").classList.toggle("on", live);
+  $("rBtn").setAttribute("aria-label", live ? "Dayandır" : "Yazmağa başla");
+  $("rPlay").disabled = live || !clip;
+  $("rRedo").disabled = live || !clip;
+  const last = rec.idx === rec.list.length - 1;
+  $("rNext").classList.toggle("hidden", last);
+  $("rNext").disabled = live || !clip?.ok;
+  if (!live) {
+    $("rTime").textContent = clip ? fmtSec(clip.seconds) : "0,0 s";
+    $("rMeter").style.width = "0%";
+    $("rHint").textContent = !clip ? "Düyməni basın, cümləni oxuyun, sonra yenə basın."
+      : clip.ok ? (last ? "Hazırdır. Aşağıdan «Əlavə et» düyməsini basın." : "Yaxşıdır. Növbəti cümləyə keçin.")
+      : "Bu yazını yenidən yazın.";
+    $("rHint").className = "rec-hint" + (clip ? (clip.ok ? " ok" : " bad") : "");
+    if (clip) vError(clip.problem || clip.note || "", !clip.problem);
+  }
+  updateSaveButton();
+}
+function updateSaveButton() {
+  $("vSave").disabled = vMode === "rec" && !(rec.clips.length === rec.list.length && rec.clips.every((c) => c?.ok));
+}
+
+$("rSwap").addEventListener("click", () => {
+  if (!rec.pool.length) return;
+  rec.pool.push(rec.list[rec.idx]);
+  rec.list[rec.idx] = rec.pool.shift();
+  rec.clips[rec.idx] = undefined;
+  vError(""); renderRec();
+});
+$("rBtn").addEventListener("click", () => (rec.live ? stopTake(false) : startTake()));
+$("rRedo").addEventListener("click", () => { stopClip(); rec.clips[rec.idx] = undefined; vError(""); renderRec(); startTake(); });
+$("rNext").addEventListener("click", () => { stopClip(); rec.idx = Math.min(rec.idx + 1, rec.list.length - 1); vError(""); renderRec(); });
+$("rPlay").addEventListener("click", () => {
+  const clip = rec.clips[rec.idx];
+  if (!clip) return;
+  if (rec.audio) return stopClip();
+  if (!player.paused) player.pause();
+  rec.audio = new Audio(URL.createObjectURL(wavBlob([clip.samples], clip.sr, 0)));
+  rec.audio.onended = stopClip;
+  rec.audio.play().catch(stopClip);
+  $("rPlay").textContent = "Dayandır";
+});
+function stopClip() {
+  if (rec.audio) { rec.audio.pause(); URL.revokeObjectURL(rec.audio.src); rec.audio = null; }
+  $("rPlay").textContent = "Dinlə";
+}
+
+async function startTake() {
+  stopClip(); vError("");
+  if (!navigator.mediaDevices?.getUserMedia) return vError("Bu pəncərədə mikrofon dəstəklənmir. «Fayl yüklə» rejimindən istifadə edin.");
+  if (!player.paused) player.pause();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) {
+    const denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
+    return vError(denied ? (PLATFORM === "mac"
+      ? "Mikrofona icazə verilməyib. Sistem Ayarları → Məxfilik və Təhlükəsizlik → Mikrofon bölməsində GöyAlma TTS-i aktiv edin, sonra proqramı yenidən açın."
+      : "Mikrofona icazə verilməyib. Windows Ayarları → Məxfilik → Mikrofon bölməsində masaüstü proqramlarına icazə verin və pəncərənin yuxarısındakı icazə sualına «İcazə ver» deyin.")
+      : "Mikrofon tapılmadı. Mikrofonun qoşulu olduğunu yoxlayın.");
+  }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume().catch(() => {});
+  const src = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const live = { stream, ctx, src, node, chunks: [], t0: performance.now(), timer: 0 };
+  node.onaudioprocess = (ev) => {
+    const d = ev.inputBuffer.getChannelData(0);
+    live.chunks.push(new Float32Array(d));
+    let sum = 0, peak = 0;
+    for (let i = 0; i < d.length; i++) { sum += d[i] * d[i]; peak = Math.max(peak, Math.abs(d[i])); }
+    const db = 10 * Math.log10(sum / d.length + 1e-12);
+    $("rMeter").style.width = Math.max(0, Math.min(100, (db + 60) * 100 / 54)).toFixed(0) + "%";
+    $("rMeter").classList.toggle("hot", peak > 0.98);
+  };
+  src.connect(node); node.connect(ctx.destination);
+  live.timer = setInterval(() => {
+    const s = (performance.now() - live.t0) / 1000;
+    $("rTime").textContent = fmtSec(s);
+    if (s >= REC_MAX_TAKE) stopTake(false);
+  }, 100);
+  rec.live = live;
+  $("rHint").className = "rec-hint live"; $("rHint").textContent = "Yazılır… Cümləni oxuyun, bitəndə düyməni basın.";
+  renderRec();
+}
+function stopTake(discard) {
+  const live = rec.live;
+  if (!live) return;
+  rec.live = null;
+  clearInterval(live.timer);
+  try { live.src.disconnect(); live.node.disconnect(); } catch (_) {}
+  live.stream.getTracks().forEach((t) => t.stop());
+  const sr = live.ctx.sampleRate;
+  live.ctx.close().catch(() => {});
+  if (discard) return;
+  let n = 0;
+  for (const c of live.chunks) n += c.length;
+  const all = new Float32Array(n);
+  n = 0;
+  for (const c of live.chunks) { all.set(c, n); n += c.length; }
+  rec.clips[rec.idx] = analyseTake(all, sr, rec.list[rec.idx]);
+  renderRec();
+}
+
+/* Trim the silence around one take and judge it: loud enough, not clipped, the whole sentence read. */
+function analyseTake(x, sr, text) {
+  const hop = Math.round(sr * 0.02), frames = [];
+  for (let i = 0; i + hop <= x.length; i += hop) {
+    let s = 0;
+    for (let j = i; j < i + hop; j++) s += x[j] * x[j];
+    frames.push(10 * Math.log10(s / hop + 1e-12));
+  }
+  const clip = { samples: new Float32Array(0), sr, text, seconds: 0, ok: false, problem: "", note: "" };
+  if (frames.length < 10) { clip.problem = "Yazı çox qısadır. Düyməni basıb cümləni tam oxuyun."; return clip; }
+  const sorted = frames.slice().sort((a, b) => a - b);
+  const floor = sorted[Math.floor(sorted.length * 0.1)], top = sorted[sorted.length - 1];
+  const gate = Math.max(floor + 10, top - 38);
+  let a = frames.findIndex((f) => f > gate), b = frames.length - 1;
+  while (b > a && frames[b] <= gate) b--;
+  const start = Math.max(0, (a - 6) * hop), end = Math.min(x.length, (b + 11) * hop);   // 0.12 s before, 0.2 s after
+  const y = x.slice(start, end);
+  let peak = 0;
+  for (let i = 0; i < y.length; i++) peak = Math.max(peak, Math.abs(y[i]));
+  const speech = frames.slice(a, b + 1).filter((f) => f > gate).sort((p, q) => p - q);
+  const level = speech.length ? speech[Math.floor(speech.length / 2)] : -100;
+  const voiced = (b - a + 1) * hop / sr;
+  const rate = text.replace(/\s/g, "").length / Math.max(voiced, 0.1);
+  clip.samples = y; clip.seconds = y.length / sr;
+  if (a < 0 || top - floor < 12 || voiced < 1.0) clip.problem = "Səs eşidilmədi. Mikrofonun düzgün seçildiyini yoxlayın və cümləni yenidən oxuyun.";
+  else if (level < -45) clip.problem = "Səs çox zəifdir. Mikrofona bir az yaxınlaşın və yenidən oxuyun.";
+  else if (peak >= 0.99) clip.problem = "Səs çox ucadır, kəsilir. Mikrofondan bir az uzaqlaşın və ya daha sakit danışın.";
+  else if (rate > 24) clip.problem = "Cümlə tam oxunmayıb kimi görünür. Cümləni əvvəldən axıra qədər oxuyun.";
+  else if (rate < 6) clip.problem = "Yazıda uzun fasilə və ya artıq danışıq var. Yalnız ekrandakı cümləni oxuyun.";
+  else if (floor > -50) clip.note = "Arxa fonda səs-küy eşidilir. Mümkünsə daha sakit yerdə yazın, nəticə daha təmiz olar.";
+  clip.ok = !clip.problem;
+  return clip;
+}
+
+/* 16-bit mono WAV of the given takes, joined with `gap` seconds of silence. */
+function wavBlob(parts, sr, gap) {
+  const pad = Math.round(sr * gap);
+  const total = parts.reduce((n, p) => n + p.length, 0) + pad * Math.max(0, parts.length - 1);
+  const buf = new ArrayBuffer(44 + total * 2), v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + total * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+  v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, "data"); v.setUint32(40, total * 2, true);
+  let o = 44;
+  parts.forEach((p, k) => {
+    if (k) o += pad * 2;
+    for (let i = 0; i < p.length; i++, o += 2) v.setInt16(o, Math.max(-1, Math.min(1, p[i])) * 32767, true);
+  });
+  return new Blob([buf], { type: "audio/wav" });
+}
+/* The recorded reference: takes in order while they fit in REC_MAX_TOTAL seconds, with their exact text. */
+function recordedVoice() {
+  const use = [];
+  let seconds = 0;
+  for (const c of rec.clips) {
+    const next = seconds + (use.length ? REC_GAP : 0) + c.seconds;
+    if (use.length && next > REC_MAX_TOTAL) break;
+    use.push(c); seconds = next;
+  }
+  return { blob: wavBlob(use.map((c) => c.samples), use[0].sr, REC_GAP), text: use.map((c) => c.text).join(" "), seconds };
+}
+
 $("vFile").addEventListener("change", () => {
   const f = $("vFile").files[0];
   if (!f) return;
@@ -441,23 +666,33 @@ $("vFile").addEventListener("change", () => {
 });
 $("vSave").addEventListener("click", async (e) => {
   e.preventDefault();
-  const err = (m) => { $("vError").textContent = m; $("vError").classList.remove("hidden"); };
-  const f = $("vFile").files[0];
-  if (!f) return err("Səs faylını seçin.");
-  if ($("vText").value.trim().split(/\s+/).length < 3) return err("Nümunədə deyilən sözləri tam yazın.");
+  const err = (m) => vError(m);
+  let body, filename, text;
+  if (vMode === "rec") {
+    if (rec.live) return err("Əvvəlcə yazını dayandırın.");
+    if (!(rec.clips.length === rec.list.length && rec.clips.every((c) => c?.ok))) return err("Hər üç cümləni oxuyun.");
+    const voice = recordedVoice();
+    body = voice.blob; filename = "recorded.wav"; text = voice.text;
+    if (!$("vName").value.trim()) $("vName").value = "Mənim səsim";
+  } else {
+    const f = $("vFile").files[0];
+    if (!f) return err("Səs faylını seçin.");
+    if ($("vText").value.trim().split(/\s+/).length < 3) return err("Nümunədə deyilən sözləri tam yazın.");
+    if (f.size > 40 * 2 ** 20) return err("Fayl çox böyükdür (maksimum 40 MB). 5–15 saniyəlik nümunə kifayətdir.");
+    body = f; filename = f.name; text = $("vText").value.trim();
+  }
   if (!$("vConsent").checked) return err("Davam etmək üçün razılıq qutusunu işarələyin.");
-  if (f.size > 40 * 2 ** 20) return err("Fayl çox böyükdür (maksimum 40 MB). 5–15 saniyəlik nümunə kifayətdir.");
   $("vSave").disabled = true;
   try {
-    const res = await api.post("/api/voices/upload", f, {
-      "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name),
-      "X-Voice-Name": encodeURIComponent($("vName").value.trim()), "X-Voice-Text": encodeURIComponent($("vText").value.trim()),
+    const res = await api.post("/api/voices/upload", body, {
+      "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(filename),
+      "X-Voice-Name": encodeURIComponent($("vName").value.trim()), "X-Voice-Text": encodeURIComponent(text),
     });
     settings.voice = res.id;
     await loadVoices(); saveSettings();
     $("voiceDialog").close();
     toast("Səs əlavə olundu. İlk səsləndirmədə nümunə yoxlanılacaq.");
-  } catch (ex) { err(ex.message); } finally { $("vSave").disabled = false; }
+  } catch (ex) { err(ex.message); } finally { updateSaveButton(); }
 });
 
 /* history */

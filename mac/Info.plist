@@ -16,6 +16,7 @@
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>LSArchitecturePriority</key><array><string>arm64</string></array>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Öz səsinizi əlavə etmək üçün ekrandakı cümlələri mikrofonla oxuyursunuz. Səs yalnız bu kompüterdə saxlanılır.</string>
   <key>NSHumanReadableCopyright</key><string>© 2026 GöyAlma · itsgoyalma.com</string>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsLocalNetworking</key><true/></dict>

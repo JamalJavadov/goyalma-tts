@@ -248,6 +248,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.beginSheetModal(for: window) { _ in completionHandler() }
     }
 
+    // The "Mikrofonla oxu" voice recorder: only the app's own local page may use the microphone.
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo,
+                 type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        let local = "http://\(origin.host):\(origin.port)" == self.origin
+        decisionHandler(local && type == .microphone ? .grant : .deny)
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
 }
 
