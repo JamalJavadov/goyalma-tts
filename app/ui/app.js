@@ -488,6 +488,7 @@ function vError(m, warn) {
 }
 function setVMode(mode) {
   if (rec.live) stopTake(true);
+  if (mode !== "rec") closeMic();
   vMode = mode;
   for (const b of document.querySelectorAll("[data-vmode]")) b.classList.toggle("on", b.dataset.vmode === mode);
   $("vRecPane").classList.toggle("hidden", mode !== "rec");
@@ -523,8 +524,10 @@ function openVoiceDialog(target) {
   $("rMicResult").textContent = ""; $("rMicResult").className = "mic-result";
   refreshMics();
   $("voiceDialog").showModal();
+  // open the microphone now: it is warm and the room sound is known before the first take
+  ensureMic().catch((e) => vError(e.message));
 }
-$("voiceDialog").addEventListener("close", () => { if (rec.live) stopTake(true); stopClip(); });
+$("voiceDialog").addEventListener("close", () => { if (rec.live) stopTake(true); stopClip(); closeMic(); });
 
 const mainDone = () => rec.list.every((it, i) => it.group !== "main" || rec.clips[i]?.ok);
 const firstOpen = () => { const i = rec.list.findIndex((_, k) => !rec.clips[k]?.ok); return i < 0 ? rec.list.length - 1 : i; };
@@ -656,42 +659,109 @@ async function refreshMics(stream) {
 }
 $("rMic").addEventListener("change", () => {
   localStorage.setItem(MIC_KEY, $("rMic").value);
+  closeMic();
   $("rMicResult").textContent = ""; $("rMicResult").className = "mic-result";
 });
 
-/* One live capture from the microphone, drawn on the level meter; `done(samples, sampleRate)` on stop. */
-async function capture(onTick) {
+/* The microphone is opened once (first take or check) and stays open until the dialog closes or another
+   microphone is picked. Re-opening it for every take made each take start differently: the Mac input warms
+   up for a moment after it opens, so the first syllable came out weak or cut. While no take is running, the
+   last second is kept as room sound: the noise level is measured there (before the user speaks), not from
+   the gaps inside the take, and each take starts 0.3 s before the click so no syllable is lost. */
+const mic = { stream: null, ctx: null, src: null, node: null, want: null, sink: null, ring: [], ringLen: 0 };
+const PRE_ROLL = 0.3, ROOM_SECONDS = 1.0;
+function closeMic() {
+  if (!mic.stream) return;
+  try { mic.src.disconnect(); mic.node.disconnect(); } catch (_) {}
+  mic.stream.getTracks().forEach((t) => t.stop());
+  mic.ctx.close().catch(() => {});
+  Object.assign(mic, { stream: null, ctx: null, src: null, node: null, sink: null, ring: [], ringLen: 0 });
+}
+async function ensureMic() {
+  const want = localStorage.getItem(MIC_KEY) || "";
+  const track = mic.stream?.getAudioTracks()[0];
+  if (track && track.readyState === "live" && mic.want === want && mic.ctx.state !== "closed") {
+    await mic.ctx.resume().catch(() => {});
+    return mic;
+  }
+  closeMic();
   const stream = await openMic();
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   await ctx.resume().catch(() => {});
   const src = ctx.createMediaStreamSource(stream);
-  const node = ctx.createScriptProcessor(4096, 1, 1);
-  const live = { stream, ctx, src, node, chunks: [], t0: performance.now(), timer: 0 };
+  const node = ctx.createScriptProcessor(2048, 1, 1);
   node.onaudioprocess = (ev) => {
-    const d = ev.inputBuffer.getChannelData(0);
-    live.chunks.push(new Float32Array(d));
+    const d = new Float32Array(ev.inputBuffer.getChannelData(0));
+    if (mic.sink) return mic.sink(d);
+    mic.ring.push(d); mic.ringLen += d.length;                       // room sound between takes
+    while (mic.ring.length > 1 && mic.ringLen - mic.ring[0].length >= ctx.sampleRate * ROOM_SECONDS) mic.ringLen -= mic.ring.shift().length;
+  };
+  src.connect(node); node.connect(ctx.destination);
+  Object.assign(mic, { stream, ctx, src, node, want, sink: null, ring: [], ringLen: 0, opened: performance.now() });
+  return mic;
+}
+/* The browser must not process the voice (echo cancelling, noise suppression and gain control change the
+   level inside a sentence); a WebView may switch them on by itself, so it is checked before every take. */
+async function rawSettings(track) {
+  const s = track.getSettings ? track.getSettings() : {};
+  if (s.echoCancellation || s.noiseSuppression || s.autoGainControl)
+    await track.applyConstraints({ echoCancellation: false, noiseSuppression: false, autoGainControl: false }).catch(() => {});
+  return track.getSettings ? track.getSettings() : {};
+}
+const joinChunks = (list) => {
+  let n = 0;
+  for (const c of list) n += c.length;
+  const all = new Float32Array(n);
+  n = 0;
+  for (const c of list) { all.set(c, n); n += c.length; }
+  return all;
+};
+/* One take from the open microphone, drawn on the level meter. finish() → {samples, room, sr, settings}. */
+async function capture(onTick) {
+  const m = await ensureMic();
+  const track = m.stream.getAudioTracks()[0];
+  const settings = await rawSettings(track);
+  const sr = m.ctx.sampleRate;
+  const room = joinChunks(m.ring);
+  const warmMs = Math.round(performance.now() - m.opened);
+  const pre = room.slice(Math.max(0, room.length - Math.round(sr * PRE_ROLL)));
+  const live = { chunks: [pre], t0: performance.now(), timer: 0 };
+  m.sink = (d) => {
+    live.chunks.push(d);
     let sum = 0, peak = 0;
     for (let i = 0; i < d.length; i++) { sum += d[i] * d[i]; peak = Math.max(peak, Math.abs(d[i])); }
     const db = 10 * Math.log10(sum / d.length + 1e-12);
     $("rMeter").style.width = Math.max(0, Math.min(100, (db + 60) * 100 / 54)).toFixed(0) + "%";
     $("rMeter").classList.toggle("hot", peak > 0.98);
   };
-  src.connect(node); node.connect(ctx.destination);
   live.timer = setInterval(() => onTick((performance.now() - live.t0) / 1000), 100);
   live.finish = () => {
     clearInterval(live.timer);
-    try { src.disconnect(); node.disconnect(); } catch (_) {}
-    stream.getTracks().forEach((t) => t.stop());
-    ctx.close().catch(() => {});
+    m.sink = null; m.ring = []; m.ringLen = 0;
     $("rMeter").style.width = "0%"; $("rMeter").classList.remove("hot");
-    let n = 0;
-    for (const c of live.chunks) n += c.length;
-    const all = new Float32Array(n);
-    n = 0;
-    for (const c of live.chunks) { all.set(c, n); n += c.length; }
-    return { samples: all, sr: ctx.sampleRate };
+    return { samples: joinChunks(live.chunks), room: room.length >= sr * 0.3 ? room : null, sr, settings, warmMs,
+             label: track.label || "" };
   };
   return live;
+}
+const roomDb = (room, sr) => {
+  if (!room) return null;
+  const hop = Math.round(sr * 0.02), f = [];
+  for (let i = 0; i + hop <= room.length; i += hop) {
+    let s = 0;
+    for (let j = i; j < i + hop; j++) s += room[j] * room[j];
+    f.push(10 * Math.log10(s / hop + 1e-12));
+  }
+  f.sort((a, b) => a - b);
+  return f.length ? f[Math.floor(f.length * 0.5)] : null;
+};
+/* What each take looked like, in the app log (no audio): lets a recording problem be traced afterwards. */
+function logTake(kind, cap, clip, extra) {
+  api.post("/api/diag", Object.assign({
+    kind, platform: PLATFORM, sr: cap.sr, mic: cap.label, warm_ms: cap.warmMs, settings: cap.settings,
+    room_db: cap.room ? +roomDb(cap.room, cap.sr).toFixed(1) : null,
+  }, clip ? { ok: clip.ok, problem: clip.problem, note: clip.note, snr: +clip.snr.toFixed(1), level_db: +(clip.rawLevel ?? -100).toFixed(1),
+              floor_db: +(clip.floor ?? -100).toFixed(1), seconds: +clip.seconds.toFixed(2), group: clip.group } : {}, extra || {})).catch(() => {});
 }
 
 async function startTake() {
@@ -710,10 +780,13 @@ function stopTake(discard) {
   const live = rec.live;
   if (!live) return;
   rec.live = null;
-  const { samples, sr } = live.finish();
+  const cap = live.finish();
   $("rMic").disabled = false; $("rMicTest").disabled = false;
   if (discard) return;
-  rec.clips[rec.idx] = analyseTake(samples, sr, rec.list[rec.idx].text);
+  const clip = analyseTake(cap.samples, cap.sr, rec.list[rec.idx].text, roomDb(cap.room, cap.sr));
+  clip.group = rec.list[rec.idx].group;
+  rec.clips[rec.idx] = clip;
+  logTake("take", cap, clip, { index: rec.idx + 1 });
   renderRec();
 }
 
@@ -735,9 +808,9 @@ $("rMicTest").addEventListener("click", async () => {
   function finish() {
     if (done) return;
     done = true;
-    const { samples, sr } = live.finish();
+    const cap = live.finish();
     $("rMicTest").disabled = false; $("rBtn").disabled = false; $("rMic").disabled = false;
-    const m = measure(samples, sr, Math.round(sr * 1.2));
+    const m = measure(cap.samples, cap.sr, Math.round(cap.sr * (1.2 + PRE_ROLL)));
     const fix = PLATFORM === "mac" ? "Sistem Ayarları → Səs → Giriş bölməsində səviyyəni 70–80%-ə qaldırın"
       : "Windows Ayarları → Səs → Giriş → Mikrofonun xüsusiyyətləri bölməsində səviyyəni 70–80%-ə qaldırın";
     let cls = "ok", msg;
@@ -749,6 +822,7 @@ $("rMicTest").addEventListener("click", async () => {
     else msg = "Mikrofon yaxşıdır. Eyni məsafədə qalıb cümlələri oxuyun.";
     out.className = "mic-result " + cls;
     out.textContent = `${msg}  (danışıq ${Math.round(m.speech)} dB, fon ${Math.round(m.noise)} dB)`;
+    logTake("check", cap, null, { speech_db: +m.speech.toFixed(1), noise_db: +m.noise.toFixed(1), verdict: cls });
   }
 });
 
@@ -800,7 +874,7 @@ function levelTake(y, frames, hop, gate, level) {
 
 /* Trim the silence around one take, judge it by how clearly the voice stands out from the room (not by its raw
    loudness: quiet but clean takes are fine), then level it so every take sounds alike. */
-function analyseTake(x, sr, text) {
+function analyseTake(x, sr, text, room) {
   const hop = Math.round(sr * 0.02), frames = [];
   for (let i = 0; i + hop <= x.length; i += hop) {
     let s = 0;
@@ -810,7 +884,10 @@ function analyseTake(x, sr, text) {
   const clip = { samples: new Float32Array(0), sr, text, seconds: 0, ok: false, problem: "", note: "", snr: 0 };
   if (frames.length < 10) { clip.problem = "Yazı çox qısadır. Düyməni basıb cümləni tam oxuyun."; return clip; }
   const sorted = frames.slice().sort((a, b) => a - b);
-  const floor = sorted[Math.floor(sorted.length * 0.1)], top = sorted[sorted.length - 1];
+  // room sound measured before the click when there is one; the take's own gaps are a fallback (a take with
+  // little silence would make the speech itself look like noise)
+  const own = sorted[Math.floor(sorted.length * 0.1)], top = sorted[sorted.length - 1];
+  const floor = room != null ? Math.min(own, room) : own;
   const gate = Math.max(floor + 10, top - 38);
   let a = frames.findIndex((f) => f > gate), b = frames.length - 1;
   while (b > a && frames[b] <= gate) b--;
@@ -824,7 +901,7 @@ function analyseTake(x, sr, text) {
   const voiced = (b - a + 1) * hop / sr;
   const rate = text.replace(/\s/g, "").length / Math.max(voiced, 0.1);
   const fix = PLATFORM === "mac" ? "Sistem Ayarları → Səs → Giriş bölməsində səviyyəni qaldırın" : "Windows səs ayarlarında mikrofonun səviyyəsini qaldırın";
-  clip.snr = snr;
+  clip.snr = snr; clip.rawLevel = level; clip.floor = floor;
   if (a < 0 || top - floor < 12 || voiced < 1.0) clip.problem = floor > -60
     ? "Danışıq fondakı səs-küydən seçilmir. Mikrofona yaxınlaşın və ya daha sakit yerdə oxuyun."
     : "Səs eşidilmədi. Siyahıdan düzgün mikrofonu seçin və cümləni yenidən oxuyun.";

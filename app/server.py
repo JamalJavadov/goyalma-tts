@@ -911,6 +911,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"id": app.voices.add(name, filename, data, text)})
             raw = self._body()
             body = json.loads(raw.decode("utf-8")) if raw else {}
+            if url.path == "/api/diag":       # recording diagnostics from the voice dialog (numbers only, no audio)
+                log("diag " + json.dumps(body, ensure_ascii=False)[:1500])
+                return self._json({"ok": True})
             if url.path == "/api/ping":
                 app.last_ping = time.time()
                 return self._json({"ok": True})
